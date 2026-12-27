@@ -72,6 +72,7 @@ private:
 
 	long long search_space;
 	int k;
+	std::vector<std::pair<ui, ui> > anchors;
 
 public:
 	Application(ui _verify_upper_bound, const char *lower_bound, int stop) ;
@@ -79,6 +80,8 @@ public:
 
 	long long get_search_space() { return search_space; }
 	bool is_q_g_swapped() const { return q_g_swapped; }
+	void set_anchors(const std::vector<std::pair<ui, ui> > &raw_anchors) ;
+	void set_incumbent(const std::vector<std::pair<ui, ui> > &raw_pairs, int incumbent_ged_hint = -1) ;
 
 	void init(const std::vector<std::pair<int,int> > &g_v, const std::vector<std::pair<std::pair<int,int>,int> > &g_e, const std::vector<std::pair<int,int> > &q_v, const std::vector<std::pair<std::pair<int,int>,int> > &q_e) ;
 	void init(const Graph *g, const Graph *q) ;

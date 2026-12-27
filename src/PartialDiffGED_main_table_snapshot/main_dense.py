@@ -21,8 +21,14 @@ def seed_everything(torch_seed):
     torch.backends.cudnn.benchmark = False
 
 
-def _imdb_split_test_k_requested(args):
+def _any_imdb_split_test_k_flag(args):
     return int(getattr(args, "test_k_small", 0) or 0) > 0 or int(getattr(args, "test_k_large", 0) or 0) > 0
+
+
+def _imdb_split_test_k_requested(args):
+    if not _any_imdb_split_test_k_flag(args):
+        return False
+    return _resolve_imdb_split_test_k(args, "small") != _resolve_imdb_split_test_k(args, "large")
 
 
 def _resolve_imdb_split_test_k(args, split_name):
@@ -103,9 +109,9 @@ def main():
         else:
             if args.experiment != "test":
                 raise ValueError("main_dense.py currently supports --experiment test only.")
+            if _any_imdb_split_test_k_flag(args) and str(args.dataset).upper() != "IMDB":
+                raise ValueError("--test-k-small/--test-k-large are only supported for --dataset IMDB.")
             if _imdb_split_test_k_requested(args):
-                if str(args.dataset).upper() != "IMDB":
-                    raise ValueError("--test-k-small/--test-k-large are only supported for --dataset IMDB.")
                 if args.testset == "test":
                     for split_name in ("small", "large"):
                         split_k = _resolve_imdb_split_test_k(args, split_name)
@@ -136,9 +142,14 @@ def main():
                         top_k_approach=args.topk_approach,
                     )
             else:
+                effective_k = (
+                    _resolve_imdb_split_test_k(args, args.testset if args.testset in {"small", "large"} else "small")
+                    if (_any_imdb_split_test_k_flag(args) and args.testset in {"test", "small", "large"})
+                    else args.test_k
+                )
                 trainer.score(
                     testing_graph_set=args.testset,
-                    test_k=args.test_k,
+                    test_k=effective_k,
                     top_k_approach=args.topk_approach,
                 )
     except Exception as exc:

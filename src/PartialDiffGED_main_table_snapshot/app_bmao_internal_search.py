@@ -26,10 +26,15 @@ def resolve_v5_runtime_config(runner):
 def _resolve_gpu_refine_runtime_config_base(runner):
     cfg = resolve_v5_runtime_config(runner)
     args = runner.trainer.args
+    branch_width = max(1, int(getattr(args, 'v9_branch_width', runner.branch_topk)))
+    raw_candidate_cap = int(getattr(args, 'v9_candidate_cap', 0))
+    candidate_cap = branch_width if raw_candidate_cap <= 0 else max(1, raw_candidate_cap)
     cfg.update({
         'beam_width': max(1, int(getattr(args, 'v9_beam_width', runner.beam_width))),
-        'branch_width': max(1, int(getattr(args, 'v9_branch_width', runner.branch_topk))),
-        'candidate_cap': max(1, int(getattr(args, 'v9_candidate_cap', max(runner.branch_topk, 1)))),
+        'branch_width': branch_width,
+        'candidate_cap': candidate_cap,
+        'ub_prune': bool(getattr(args, 'v9_ub_prune', True)),
+        'repair_max_rounds': int(getattr(args, 'repair_max_rounds', 6)),
         'lb_type': str(getattr(args, 'v9_lb_type', 'row_col_min')),
         'action_lb_slack': float(getattr(args, 'v9_action_lb_slack', -1.0)),
         'rerank_pool': max(1, int(getattr(args, 'v9_rerank_pool', 32))),
@@ -395,15 +400,21 @@ def _greedy_complete_row_maps_from_score(
     batch_n1 = n1.index_select(0, pair_idx)
     batch_n2 = n2.index_select(0, pair_idx)
     # Even nonfinite scores must leave legal targets available to completion.
-    completion_score = torch.nan_to_num(completion_score, nan=torch.finfo(completion_score.dtype).min)
+    completion_score = torch.where(
+        torch.isnan(completion_score),
+        torch.full_like(completion_score, torch.finfo(completion_score.dtype).min),
+        completion_score,
+    )
     completion_score = completion_score.masked_fill(
         col_ids.view(1, 1, -1) >= batch_n2.view(-1, 1, 1), float('-inf'))
-    if runner.assignment_backend == 'row_top1_unique_n2':
+    if runner.assignment_backend in {'auto', 'row_top1_unique_n2'}:
+        max_repair_rounds = int(getattr(runner.trainer.args, 'repair_max_rounds', 6))
         return runner._complete_row_maps_row_top1_unique(
             completion_score,
             row_maps,
             batch_n1,
             batch_n2,
+            max_repair_rounds=max_repair_rounds,
         )
 
     partial, _, _ = runner._build_partial_from_row_mapping(row_maps, max_n2)
@@ -716,11 +727,12 @@ def _run_gpu_refine_search(runner, contexts, variant_name, completion_mode):
         runner._profile_stop(lower_bound_start, 'search.lower_bound')
 
         action_score = action_lb.masked_fill(~action_valid, float('inf'))
-        ub_prune_mask = action_valid & (action_lb >= best_ub.view(-1, 1, 1))
-        if ub_prune_stats_enable:
-            ub_pre_valid_total += action_valid.sum()
-            ub_pruned_total += ub_prune_mask.sum()
-        action_score = action_score.masked_fill(ub_prune_mask, float('inf'))
+        if bool(cfg.get('ub_prune', True)):
+            ub_prune_mask = action_valid & (action_lb >= best_ub.view(-1, 1, 1))
+            if ub_prune_stats_enable:
+                ub_pre_valid_total += action_valid.sum()
+                ub_pruned_total += ub_prune_mask.sum()
+            action_score = action_score.masked_fill(ub_prune_mask, float('inf'))
         if action_lb_slack is not None and action_lb_slack >= 0.0:
             parent_best_score = action_score.min(dim=2, keepdim=True).values
             slack_keep = action_score <= (parent_best_score + float(action_lb_slack))
@@ -751,51 +763,72 @@ def _run_gpu_refine_search(runner, contexts, variant_name, completion_mode):
         if flat_pool_pair.numel() == 0:
             break
         flat_pool_maps = pool_maps[flat_pool_pair, flat_pool_slot]
-        if completion_mode == 'diffusion_score':
-            completion_score = score_batch.index_select(0, flat_pool_pair)
-        elif completion_mode == 'ged_aware':
-            completion_score = _build_ged_aware_completion_score(
+        total_pool_states = int(flat_pool_pair.numel())
+        env_pool_chunk = os.environ.get('PARTIALDIFF_POOL_EVAL_CHUNK', '').strip()
+        if env_pool_chunk:
+            pool_eval_chunk = max(1, int(env_pool_chunk))
+        elif device.type == 'cuda' and (
+            torch.cuda.mem_get_info(device)[0]
+            + max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+        ) >= 8 * (1024 ** 3):
+            pool_eval_chunk = 65536
+        else:
+            pool_eval_chunk = 2048
+        completed_pool_maps = torch.empty_like(flat_pool_maps)
+        pool_exact_cost = torch.empty((total_pool_states,), dtype=torch.float32, device=device)
+
+        for chunk_start in range(0, total_pool_states, pool_eval_chunk):
+            chunk_end = min(total_pool_states, chunk_start + pool_eval_chunk)
+            chunk_pair = flat_pool_pair[chunk_start:chunk_end]
+            chunk_maps = flat_pool_maps[chunk_start:chunk_end]
+            if completion_mode == 'diffusion_score':
+                completion_score = score_batch.index_select(0, chunk_pair)
+            elif completion_mode == 'ged_aware':
+                completion_score = _build_ged_aware_completion_score(
+                    runner=runner,
+                    row_maps=chunk_maps,
+                    pair_idx=chunk_pair,
+                    node_cost_batch=node_cost_batch,
+                    ged_adj1_batch=ged_adj1_batch,
+                    ged_adj2_batch=ged_adj2_batch,
+                    n2=n2,
+                    max_n2=max_n2,
+                )
+            else:
+                raise RuntimeError(f'Unsupported completion mode for {variant_name}: {completion_mode!r}')
+
+            completion_start = runner._profile_start()
+            completed_chunk = _greedy_complete_row_maps_from_score(
                 runner=runner,
-                row_maps=flat_pool_maps,
-                pair_idx=flat_pool_pair,
-                node_cost_batch=node_cost_batch,
-                ged_adj1_batch=ged_adj1_batch,
-                ged_adj2_batch=ged_adj2_batch,
+                row_maps=chunk_maps,
+                pair_idx=chunk_pair,
+                completion_score=completion_score,
+                n1=n1,
                 n2=n2,
                 max_n2=max_n2,
+                row_ids=row_ids,
+                col_ids=col_ids,
             )
-        else:
-            raise RuntimeError(f'Unsupported completion mode for {variant_name}: {completion_mode!r}')
+            runner._profile_stop(completion_start, 'search.greedy_completion')
+            del completion_score
 
-        completion_start = runner._profile_start()
-        completed_pool_maps = _greedy_complete_row_maps_from_score(
-            runner=runner,
-            row_maps=flat_pool_maps,
-            pair_idx=flat_pool_pair,
-            completion_score=completion_score,
-            n1=n1,
-            n2=n2,
-            max_n2=max_n2,
-            row_ids=row_ids,
-            col_ids=col_ids,
-        )
-        runner._profile_stop(completion_start, 'search.greedy_completion')
-
-        exact_score_start = runner._profile_start()
-        pool_exact_cost = _score_compact_row_maps_exact(
-            runner=runner,
-            pair_idx_all=flat_pool_pair,
-            row_maps_all=completed_pool_maps,
-            n1=n1,
-            n2=n2,
-            ged_adj2_batch=ged_adj2_batch,
-            label1_batch=label1_batch,
-            label2_batch=label2_batch,
-            left_upper_batch=left_upper_batch,
-            left_edge_count_batch=left_edge_count_batch,
-            right_edge_count_batch=right_edge_count_batch,
-        )
-        runner._profile_stop(exact_score_start, 'search.exact_score')
+            exact_score_start = runner._profile_start()
+            cost_chunk = _score_compact_row_maps_exact(
+                runner=runner,
+                pair_idx_all=chunk_pair,
+                row_maps_all=completed_chunk,
+                n1=n1,
+                n2=n2,
+                ged_adj2_batch=ged_adj2_batch,
+                label1_batch=label1_batch,
+                label2_batch=label2_batch,
+                left_upper_batch=left_upper_batch,
+                left_edge_count_batch=left_edge_count_batch,
+                right_edge_count_batch=right_edge_count_batch,
+            )
+            runner._profile_stop(exact_score_start, 'search.exact_score')
+            completed_pool_maps[chunk_start:chunk_end] = completed_chunk
+            pool_exact_cost[chunk_start:chunk_end] = cost_chunk
 
         rerank_score.fill_(float('inf'))
         rerank_score[flat_pool_pair, flat_pool_slot] = pool_exact_cost
@@ -1730,72 +1763,107 @@ class InternalAppBmaoSearchRunner:
         return decoded
 
     @staticmethod
-    def _complete_partial_matchings_row_top1_unique(score_batch, partial_matchings, blocked_rows, full_sizes):
+    def _complete_partial_matchings_row_top1_unique(score_batch, partial_matchings, blocked_rows, full_sizes, max_repair_rounds=6):
         decoded = partial_matchings.clone()
-        selected = decoded > 0.5
-        row_taken = selected.any(dim=2) | blocked_rows
-        col_taken = selected.any(dim=1)
-        selected_counts = selected.reshape(selected.shape[0], -1).sum(dim=1).long()
         num_states, n1, n2 = score_batch.shape
         if num_states == 0 or n1 == 0 or n2 == 0:
             return decoded
 
-        work_scores = score_batch.clone()
+        device = score_batch.device
+        selected = decoded > 0.5
+        row_valid = ~blocked_rows
+        col_valid = torch.isfinite(score_batch).any(dim=1) | selected.any(dim=1)
+        batch_n2 = col_valid.sum(dim=1).long()
+        full_sizes = torch.minimum(full_sizes.to(device=device, dtype=torch.long), batch_n2)
+
+        row_maps = torch.where(
+            selected.any(dim=2),
+            selected.to(dtype=torch.int32).argmax(dim=2).to(dtype=torch.long),
+            torch.full((num_states, n1), -1, dtype=torch.long, device=device),
+        )
+        batch_n1 = row_valid.sum(dim=1).long()
+        # Use general dense repair directly when row_valid or col_valid is non-prefix.
+        row_taken = selected.any(dim=2) | blocked_rows
+        col_taken = selected.any(dim=1) | (~col_valid)
+        selected_counts = selected.reshape(num_states, -1).sum(dim=1).long()
+
+        work_scores = torch.where(
+            torch.isnan(score_batch),
+            torch.full_like(score_batch, torch.finfo(score_batch.dtype).min),
+            score_batch,
+        )
         work_scores = work_scores.masked_fill(row_taken.unsqueeze(2), float('-inf'))
         work_scores = work_scores.masked_fill(col_taken.unsqueeze(1), float('-inf'))
-        row_ids = torch.arange(n1, device=score_batch.device, dtype=torch.long).view(1, -1).expand(num_states, -1)
-        row_sentinel = torch.full_like(row_ids, n1)
-        max_steps = int(full_sizes.max().item()) if full_sizes.numel() > 0 else 0
-        for _ in range(max_steps):
-            active_batch_mask = selected_counts < full_sizes
-            if not bool(active_batch_mask.any()):
-                break
 
+        # Stage 1: single parallel row-top1 proposal + column conflict resolution.
+        active_batch_mask = selected_counts < full_sizes
+        if bool(active_batch_mask.any()):
             row_best_scores, row_best_cols = torch.max(work_scores, dim=2)
-            valid = active_batch_mask.view(-1, 1) & torch.isfinite(row_best_scores)
-            if not bool(valid.any()):
-                break
+            valid = active_batch_mask.view(-1, 1) & (~row_taken) & torch.isfinite(row_best_scores)
+            if bool(valid.any()):
+                safe_scores = row_best_scores.masked_fill(~valid, float('-inf'))
+                col_best_scores = torch.full((num_states, n2), float('-inf'), dtype=score_batch.dtype, device=device)
+                col_best_scores.scatter_reduce_(1, row_best_cols, safe_scores, reduce='amax', include_self=True)
+                winners = valid & (row_best_scores == col_best_scores.gather(1, row_best_cols))
+                row_ids = torch.arange(n1, device=device, dtype=torch.long).view(1, -1).expand(num_states, -1)
+                row_sentinel = torch.full_like(row_ids, n1)
+                candidate_rows = torch.where(winners, row_ids, row_sentinel)
+                col_best_rows = torch.full((num_states, n2), n1, dtype=torch.long, device=device)
+                col_best_rows.scatter_reduce_(1, row_best_cols, candidate_rows, reduce='amin', include_self=True)
+                final_winners = winners & (row_ids == col_best_rows.gather(1, row_best_cols))
+                if bool(final_winners.any()):
+                    s_idx, r_idx = torch.nonzero(final_winners, as_tuple=True)
+                    c_idx = row_best_cols[s_idx, r_idx]
+                    decoded[s_idx, r_idx, c_idx] = 1.0
+                    row_taken[s_idx, r_idx] = True
+                    col_taken[s_idx, c_idx] = True
+                    work_scores[s_idx, r_idx, :] = float('-inf')
+                    work_scores[s_idx, :, c_idx] = float('-inf')
+                    selected_counts += torch.bincount(s_idx, minlength=num_states).to(dtype=selected_counts.dtype)
 
-            safe_scores = row_best_scores.masked_fill(~valid, float('-inf'))
-            col_best_scores = torch.full(
-                (num_states, n2),
-                float('-inf'),
-                dtype=score_batch.dtype,
-                device=score_batch.device,
-            )
-            col_best_scores.scatter_reduce_(
-                1,
-                row_best_cols,
-                safe_scores,
-                reduce='amax',
-                include_self=True,
-            )
-            winners = valid & (row_best_scores == col_best_scores.gather(1, row_best_cols))
-            candidate_rows = torch.where(winners, row_ids, row_sentinel)
-            col_best_rows = torch.full((num_states, n2), n1, dtype=torch.long, device=score_batch.device)
-            col_best_rows.scatter_reduce_(
-                1,
-                row_best_cols,
-                candidate_rows,
-                reduce='amin',
-                include_self=True,
-            )
-            final_winners = winners & (row_ids == col_best_rows.gather(1, row_best_cols))
-            if not bool(final_winners.any()):
+        # Stage 2: at most R_rep global-greedy repair rounds.
+        rem_max = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
+        repair_limit = rem_max if int(max_repair_rounds) < 0 else min(rem_max, int(max_repair_rounds))
+        state_ids = torch.arange(num_states, device=device, dtype=torch.long)
+        for _ in range(repair_limit):
+            active = selected_counts < full_sizes
+            if not bool(active.any()):
                 break
+            flat_scores = work_scores.view(num_states, -1)
+            best_idx = torch.argmax(flat_scores, dim=1)
+            best_scores = flat_scores[state_ids, best_idx]
+            active = active & torch.isfinite(best_scores)
+            if not bool(active.any()):
+                break
+            s_idx = state_ids[active]
+            r_idx = (best_idx // n2)[active]
+            c_idx = (best_idx % n2)[active]
+            decoded[s_idx, r_idx, c_idx] = 1.0
+            row_taken[s_idx, r_idx] = True
+            col_taken[s_idx, c_idx] = True
+            work_scores[s_idx, r_idx, :] = float('-inf')
+            work_scores[s_idx, :, c_idx] = float('-inf')
+            selected_counts[s_idx] += 1
 
-            active_state, active_rows = torch.nonzero(final_winners, as_tuple=True)
-            active_cols = row_best_cols[active_state, active_rows]
-            decoded[active_state, active_rows, active_cols] = 1.0
-            row_taken[active_state, active_rows] = True
-            col_taken[active_state, active_cols] = True
-            work_scores[active_state, active_rows, :] = float('-inf')
-            work_scores[active_state, :, active_cols] = float('-inf')
-            selected_counts += torch.bincount(active_state, minlength=num_states).to(dtype=selected_counts.dtype)
+        # Stage 3: ascending-index prefix-sum fallback in O(n1 + n2).
+        left = (full_sizes - selected_counts).clamp_min(0)
+        if bool((left > 0).any()):
+            free_rows = row_valid & (~row_taken)
+            free_cols = col_valid & (~col_taken)
+            left = torch.minimum(left, torch.minimum(free_rows.sum(dim=1), free_cols.sum(dim=1)))
+            width = int(left.max().item())
+            if width > 0:
+                row_rank = torch.cumsum(free_rows.to(dtype=torch.long), dim=1) - 1
+                col_rank = torch.cumsum(free_cols.to(dtype=torch.long), dim=1) - 1
+                free_col_compact = torch.zeros((num_states, width), dtype=torch.long, device=device)
+                cs_idx, cc_idx = torch.nonzero(free_cols & (col_rank < left.view(-1, 1)), as_tuple=True)
+                free_col_compact[cs_idx, col_rank[cs_idx, cc_idx]] = cc_idx
+                rs_idx, rr_idx = torch.nonzero(free_rows & (row_rank < left.view(-1, 1)), as_tuple=True)
+                decoded[rs_idx, rr_idx, free_col_compact[rs_idx, row_rank[rs_idx, rr_idx]]] = 1.0
         return decoded
 
     @staticmethod
-    def _complete_row_maps_row_top1_unique(score_batch, row_maps, batch_n1, batch_n2):
+    def _complete_row_maps_row_top1_unique(score_batch, row_maps, batch_n1, batch_n2, max_repair_rounds=6):
         completed = row_maps.clone()
         num_states, n1, n2 = score_batch.shape
         if num_states == 0 or n1 == 0 or n2 == 0:
@@ -1808,77 +1876,113 @@ class InternalAppBmaoSearchRunner:
         row_ids_1d = torch.arange(n1, device=device, dtype=torch.long)
         row_valid = row_ids_1d.view(1, -1) < batch_n1.view(-1, 1)
         col_valid = torch.arange(n2, device=device, dtype=torch.long).view(1, -1) < batch_n2.view(-1, 1)
-        row_taken = (completed >= 0) | (~row_valid)
-        selected_counts = ((completed >= 0) & row_valid).sum(dim=1).long()
 
-        col_taken = torch.zeros((num_states, n2), dtype=torch.bool, device=device)
-        matched = (completed >= 0) & row_valid
+        matched = (completed >= 0) & row_valid & (completed < batch_n2.view(-1, 1))
+        row_taken = matched | (~row_valid)
+        selected_counts = matched.sum(dim=1).long()
+
+        col_taken = ~col_valid.clone()
         if bool(matched.any()):
             state_idx, row_idx = torch.nonzero(matched, as_tuple=True)
-            col_taken[state_idx, completed[state_idx, row_idx].clamp(min=0, max=n2 - 1)] = True
-        col_taken |= ~col_valid
+            col_taken[state_idx, completed[state_idx, row_idx]] = True
 
-        full_sizes = batch_n1
-        max_steps = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
-        if max_steps <= 0:
-            completed = completed.masked_fill(row_valid & (completed < 0), -1)
+        full_sizes = torch.minimum(batch_n1, batch_n2).long()
+        max_missing = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
+        if max_missing <= 0:
+            completed = completed.masked_fill(row_valid & (~matched), -1)
             completed = completed.masked_fill(~row_valid, -1)
             return completed
 
-        # Keep every legal target available even for missing/nonfinite scores.
-        # Existing matches and padding are masked only after normalization.
-        work_scores = torch.nan_to_num(score_batch, nan=torch.finfo(score_batch.dtype).min)
+        work_scores = torch.where(
+            torch.isnan(score_batch),
+            torch.full_like(score_batch, torch.finfo(score_batch.dtype).min),
+            score_batch,
+        )
         work_scores.masked_fill_(row_taken.unsqueeze(2), float('-inf'))
         work_scores.masked_fill_(col_taken.unsqueeze(1), float('-inf'))
         row_ids = row_ids_1d.view(1, -1).expand(num_states, -1)
         row_sentinel = torch.full_like(row_ids, n1)
 
-        for _ in range(max_steps):
-            active_batch_mask = selected_counts < full_sizes
-            if not bool(active_batch_mask.any()):
-                break
-
+        # Stage 1 (Appendix A.2): one parallel row-wise top-1 + column conflict resolution pass.
+        active_batch_mask = selected_counts < full_sizes
+        if bool(active_batch_mask.any()):
             row_best_scores, row_best_cols = torch.max(work_scores, dim=2)
-            valid = active_batch_mask.view(-1, 1) & torch.isfinite(row_best_scores)
-            if not bool(valid.any()):
-                break
+            valid = active_batch_mask.view(-1, 1) & (~row_taken) & torch.isfinite(row_best_scores)
+            if bool(valid.any()):
+                safe_scores = row_best_scores.masked_fill(~valid, float('-inf'))
+                col_best_scores = torch.full(
+                    (num_states, n2),
+                    float('-inf'),
+                    dtype=score_batch.dtype,
+                    device=device,
+                )
+                col_best_scores.scatter_reduce_(
+                    1,
+                    row_best_cols,
+                    safe_scores,
+                    reduce='amax',
+                    include_self=True,
+                )
+                winners = valid & (row_best_scores == col_best_scores.gather(1, row_best_cols))
+                candidate_rows = torch.where(winners, row_ids, row_sentinel)
+                col_best_rows = torch.full((num_states, n2), n1, dtype=torch.long, device=device)
+                col_best_rows.scatter_reduce_(
+                    1,
+                    row_best_cols,
+                    candidate_rows,
+                    reduce='amin',
+                    include_self=True,
+                )
+                final_winners = winners & (row_ids == col_best_rows.gather(1, row_best_cols))
+                if bool(final_winners.any()):
+                    active_state, active_rows = torch.nonzero(final_winners, as_tuple=True)
+                    active_cols = row_best_cols[active_state, active_rows]
+                    completed[active_state, active_rows] = active_cols
+                    row_taken[active_state, active_rows] = True
+                    col_taken[active_state, active_cols] = True
+                    work_scores[active_state, active_rows, :] = float('-inf')
+                    work_scores[active_state, :, active_cols] = float('-inf')
+                    selected_counts += torch.bincount(active_state, minlength=num_states).to(dtype=selected_counts.dtype)
 
-            safe_scores = row_best_scores.masked_fill(~valid, float('-inf'))
-            col_best_scores = torch.full(
-                (num_states, n2),
-                float('-inf'),
-                dtype=score_batch.dtype,
-                device=device,
-            )
-            col_best_scores.scatter_reduce_(
-                1,
-                row_best_cols,
-                safe_scores,
-                reduce='amax',
-                include_self=True,
-            )
-            winners = valid & (row_best_scores == col_best_scores.gather(1, row_best_cols))
-            candidate_rows = torch.where(winners, row_ids, row_sentinel)
-            col_best_rows = torch.full((num_states, n2), n1, dtype=torch.long, device=device)
-            col_best_rows.scatter_reduce_(
-                1,
-                row_best_cols,
-                candidate_rows,
-                reduce='amin',
-                include_self=True,
-            )
-            final_winners = winners & (row_ids == col_best_rows.gather(1, row_best_cols))
-            if not bool(final_winners.any()):
+        # Stage 2 (Appendix A.2): at most R_rep global-greedy repair rounds over residual feasible scores.
+        rem_max = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
+        repair_limit = rem_max if int(max_repair_rounds) < 0 else min(rem_max, int(max_repair_rounds))
+        state_ids = torch.arange(num_states, device=device, dtype=torch.long)
+        for _ in range(repair_limit):
+            active = selected_counts < full_sizes
+            if not bool(active.any()):
                 break
+            flat_scores = work_scores.view(num_states, -1)
+            best_idx = torch.argmax(flat_scores, dim=1)
+            best_scores = flat_scores[state_ids, best_idx]
+            active = active & torch.isfinite(best_scores)
+            if not bool(active.any()):
+                break
+            s_idx = state_ids[active]
+            r_idx = (best_idx // n2)[active]
+            c_idx = (best_idx % n2)[active]
+            completed[s_idx, r_idx] = c_idx
+            row_taken[s_idx, r_idx] = True
+            col_taken[s_idx, c_idx] = True
+            work_scores[s_idx, r_idx, :] = float('-inf')
+            work_scores[s_idx, :, c_idx] = float('-inf')
+            selected_counts[s_idx] += 1
 
-            active_state, active_rows = torch.nonzero(final_winners, as_tuple=True)
-            active_cols = row_best_cols[active_state, active_rows]
-            completed[active_state, active_rows] = active_cols
-            row_taken[active_state, active_rows] = True
-            col_taken[active_state, active_cols] = True
-            work_scores[active_state, active_rows, :] = float('-inf')
-            work_scores[active_state, :, active_cols] = float('-inf')
-            selected_counts += torch.bincount(active_state, minlength=num_states).to(dtype=selected_counts.dtype)
+        # Stage 3 (Appendix A.2): deterministic batched ascending-index fallback in O(n1 + n2).
+        left = (full_sizes - selected_counts).clamp_min(0)
+        if bool((left > 0).any()):
+            free_rows = row_valid & (~row_taken)
+            free_cols = col_valid & (~col_taken)
+            left = torch.minimum(left, torch.minimum(free_rows.sum(dim=1), free_cols.sum(dim=1)))
+            width = int(left.max().item())
+            if width > 0:
+                row_rank = torch.cumsum(free_rows.to(dtype=torch.long), dim=1) - 1
+                col_rank = torch.cumsum(free_cols.to(dtype=torch.long), dim=1) - 1
+                free_col_compact = torch.zeros((num_states, width), dtype=torch.long, device=device)
+                cs_idx, cc_idx = torch.nonzero(free_cols & (col_rank < left.view(-1, 1)), as_tuple=True)
+                free_col_compact[cs_idx, col_rank[cs_idx, cc_idx]] = cc_idx
+                rs_idx, rr_idx = torch.nonzero(free_rows & (row_rank < left.view(-1, 1)), as_tuple=True)
+                completed[rs_idx, rr_idx] = free_col_compact[rs_idx, row_rank[rs_idx, rr_idx]]
 
         completed = completed.masked_fill(row_valid & (completed < 0), -1)
         completed = completed.masked_fill(~row_valid, -1)

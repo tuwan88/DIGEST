@@ -81,7 +81,13 @@ def sorted_nicely(values):
 
 
 def get_file_paths(directory, file_format="json"):
-    return sorted_nicely(glob(directory.rstrip("/") + f"/*.{file_format}"))
+    direct = sorted_nicely(glob(directory.rstrip("/") + f"/*.{file_format}"))
+    if direct:
+        return direct
+    nested = join(directory.rstrip("/"), "graphs")
+    if isdir(nested):
+        return sorted_nicely(glob(nested + f"/*.{file_format}"))
+    return []
 
 
 def ensure_cache_dir(dataset_root):
@@ -176,16 +182,20 @@ def load_all_graphs(data_location, dataset_name, load_workers=None):
     dataset_root, resolved_name = resolve_dataset_root(data_location, dataset_name)
     train_dir = join(dataset_root, "train")
     test_dir = join(dataset_root, "test")
+    root_graphs_dir = join(dataset_root, "graphs")
     with ThreadPoolExecutor(max_workers=2) as executor:
         train_future = executor.submit(iterate_get_graphs, train_dir, "json", load_workers)
         test_future = executor.submit(iterate_get_graphs, test_dir, "json", load_workers)
         train_graphs = train_future.result()
         test_graphs = test_future.result()
+    if not train_graphs and isdir(root_graphs_dir):
+        train_graphs = iterate_get_graphs(root_graphs_dir, "json", load_workers)
     graphs = train_graphs + test_graphs
     train_total = len(train_graphs)
     test_num = len(graphs) - train_total
 
     split_count_path = join(dataset_root, "graph_split_counts.json")
+    graph_split_path = join(dataset_root, "graph_split.json")
     if isfile(split_count_path):
         split_counts = json.load(open(split_count_path, "r"))
         train_num = int(split_counts["train"])
@@ -200,6 +210,19 @@ def load_all_graphs(data_location, dataset_name, load_workers=None):
                 f"graph_split_counts.json mismatch for {resolved_name}: "
                 f"test={int(split_counts['test'])}, test_dir={test_num}"
             )
+    elif isfile(graph_split_path):
+        split_obj = json.load(open(graph_split_path, "r"))
+        train_gids = [int(g) for g in split_obj.get("train_gids", [])]
+        val_gids = [int(g) for g in split_obj.get("val_gids", [])]
+        by_gid = {int(g["gid"]): g for g in train_graphs}
+        ordered_train = [by_gid[g] for g in train_gids if g in by_gid]
+        ordered_val = [by_gid[g] for g in val_gids if g in by_gid]
+        used = set(train_gids) | set(val_gids)
+        remaining = [g for g in train_graphs if int(g["gid"]) not in used]
+        graphs = ordered_train + ordered_val + remaining + test_graphs
+        train_num = len(ordered_train)
+        val_num = len(ordered_val)
+        test_num = len(graphs) - train_num - val_num
     else:
         val_num = test_num
         train_num = train_total - val_num
@@ -212,7 +235,7 @@ def load_labels(data_location, dataset_name, graphs=None, load_workers=None):
 
     train_onehot_paths = get_file_paths(join(dataset_root, "train"), "onehot")
     test_onehot_paths = get_file_paths(join(dataset_root, "test"), "onehot")
-    if train_onehot_paths or test_onehot_paths:
+    if (train_onehot_paths or test_onehot_paths) and not isfile(join(dataset_root, "graph_split.json")):
         with ThreadPoolExecutor(max_workers=2) as executor:
             train_future = executor.submit(iterate_get_graphs, join(dataset_root, "train"), "onehot", load_workers)
             test_future = executor.submit(iterate_get_graphs, join(dataset_root, "test"), "onehot", load_workers)
@@ -282,8 +305,48 @@ def build_features_from_graphs_with_workers(graphs, global_labels, resolved_name
 def load_pair_manifest(data_location, dataset_name):
     dataset_root, _ = resolve_dataset_root(data_location, dataset_name)
     manifest_path = join(dataset_root, "pair_manifest.json")
+    annotations_path = join(dataset_root, "annotations.jsonl")
     if not isfile(manifest_path):
-        return None
+        if not isfile(annotations_path):
+            return None
+        cache_path = cache_file_path(dataset_root, "pair_manifest_annotations")
+        if isfile(cache_path):
+            cached = load_pickle_cache(cache_path)
+            if cached is not None:
+                return cached
+        graph_split_path = join(dataset_root, "graph_split.json")
+        train_gids = None
+        val_gids = set()
+        if isfile(graph_split_path):
+            split_obj = json.load(open(graph_split_path, "r"))
+            train_gids = {int(g) for g in split_obj.get("train_gids", [])}
+            val_gids = {int(g) for g in split_obj.get("val_gids", [])}
+        manifest = []
+        with open(annotations_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                g1 = int(basename(str(row["graph_1"])).split(".")[0])
+                g2 = int(basename(str(row["graph_2"])).split(".")[0])
+                explicit_split = row.get("benchmark_split")
+                if explicit_split in {"train", "val", "test"}:
+                    split = str(explicit_split)
+                elif row.get("ged") is None:
+                    split = "test"
+                elif train_gids is not None:
+                    if g1 in train_gids and g2 in train_gids:
+                        split = "train"
+                    elif (g1 in val_gids or g2 in val_gids) and (g1 in (train_gids | val_gids)) and (g2 in (train_gids | val_gids)):
+                        split = "val"
+                    else:
+                        split = "test"
+                else:
+                    split = "train"
+                manifest.append({"new_query_gid": g1, "new_db_gid": g2, "benchmark_split": split})
+        save_pickle_cache(cache_path, manifest)
+        return manifest
     cache_path = cache_file_path(dataset_root, "pair_manifest")
     if isfile(cache_path):
         cached = load_pickle_cache(cache_path)
@@ -516,12 +579,38 @@ def load_ged_map(data_location="", dataset_name="AIDS", file_name="TaGED.json"):
             return cached
 
     payload_parsed = _load_dense_minimal_ged_map_from_matching_payloads(dataset_root)
-    if payload_parsed is None:
-        raise FileNotFoundError(
-            f"Could not find GED metadata for {dataset_name}: missing {path} and {payload_path}"
-        )
-    save_pickle_cache(cache_path, payload_parsed)
-    return payload_parsed
+    if payload_parsed is not None:
+        save_pickle_cache(cache_path, payload_parsed)
+        return payload_parsed
+
+    annotations_path = join(dataset_root, "annotations.jsonl")
+    if isfile(annotations_path):
+        ann_cache_path = cache_file_path(dataset_root, "ged_dict_annotations_jsonl")
+        if isfile(ann_cache_path):
+            cached = load_pickle_cache(ann_cache_path)
+            if cached is not None:
+                return cached
+        parsed = {}
+        with open(annotations_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                g1 = int(basename(str(row["graph_1"])).split(".")[0])
+                g2 = int(basename(str(row["graph_2"])).split(".")[0])
+                ged_val = float(row["ged"]) if row.get("ged") is not None else float("nan")
+                mappings = row.get("node_mapping_vectors")
+                if not mappings and row.get("node_mapping_pairs"):
+                    max_r = max((int(r) for r, _ in row["node_mapping_pairs"]), default=-1) + 1
+                    mappings = [_build_row_mapping_from_pairs(max_r, row["node_mapping_pairs"])]
+                parsed[(g1, g2)] = ((ged_val, 0.0, 0.0, 0.0), mappings or [[]])
+        save_pickle_cache(ann_cache_path, parsed)
+        return parsed
+
+    raise FileNotFoundError(
+        f"Could not find GED metadata for {dataset_name}: missing {path}, {payload_path}, and {annotations_path}"
+    )
 
 
 def load_ged(ged_dict, data_location="", dataset_name="AIDS", file_name="TaGED.json"):

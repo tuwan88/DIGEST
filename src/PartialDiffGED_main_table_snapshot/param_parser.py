@@ -56,11 +56,29 @@ def parameter_parser():
     parser.add_argument("--dense-topk-start-layer", type=int, default=2)
     parser.add_argument("--dense-topk-row", type=int, default=16)
     parser.add_argument("--dense-topk-col", type=int, default=16)
-    parser.add_argument("--dense-topk-score-source", choices=["qk_mean", "qk_max", "z_l2"], default="qk_mean")
+    parser.add_argument("--dense-topk-score-source", choices=["qk_mean", "qk_max", "z_l2", "attn_bias"], default="qk_mean")
     parser.add_argument("--dense-topk-force-current-matching", type=int, default=1)
+    parser.add_argument(
+        "--dense-layer-update-order",
+        choices=["legacy", "edge_then_node", "node_then_edge"],
+        default="legacy",
+        help="Denoiser block update order: legacy (dense edge->node, sparse node->edge), edge_then_node, or paper Algorithm 2 node_then_edge.",
+    )
 
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--test-batch-size", type=int, default=1)
+    parser.add_argument(
+        "--test-batch-size-small",
+        type=int,
+        default=0,
+        help="Optional split batch-size override for small test pairs (max(n1, n2) <= 10). Values <= 0 fall back to --test-batch-size.",
+    )
+    parser.add_argument(
+        "--test-batch-size-large",
+        type=int,
+        default=0,
+        help="Optional split batch-size override for large test pairs (max(n1, n2) > 10). Values <= 0 fall back to --test-batch-size.",
+    )
     parser.add_argument(
         "--test-nodes",
         type=int,
@@ -93,14 +111,14 @@ def parameter_parser():
     parser.add_argument(
         "--partialdiff-noise-mode",
         choices=["fixed_count", "bernoulli_drop"],
-        default="fixed_count",
-        help="PartialDiff training corruption: fixed-count subset (legacy) or independent Bernoulli keep/drop on GT=1 edges only. Both modes never create 0->1 edges.",
+        default="bernoulli_drop",
+        help="PartialDiff training corruption: independent Bernoulli keep/drop on GT=1 edges (paper Eq. 6-8) or legacy fixed-count subset.",
     )
     parser.add_argument(
         "--partialdiff-keep-schedule",
         choices=["linear", "alpha_bar"],
-        default="linear",
-        help="PartialDiff GT-edge survival schedule: legacy linear 1-t/T or the one-way categorical diffusion alpha_bar.",
+        default="alpha_bar",
+        help="PartialDiff GT-edge survival schedule: one-way categorical absorption alpha_bar (paper Eq. 7-8) or legacy linear 1-t/T.",
     )
 
     parser.add_argument("--topk-approach", choices=["parallel"], default="parallel")
@@ -155,8 +173,8 @@ def parameter_parser():
         old_flags=("--app-bmao-anchor-ratio",),
         dest="app_bmao_anchor_ratio",
         type=float,
-        default=0.6,
-        help="Keep the highest-probability fraction of matched edges as hard anchors before refinement.",
+        default=0.0,
+        help="Keep the highest-probability fraction of matched edges as hard anchors before refinement (paper default 0.0).",
     )
     add_arg(
         "--app-bmao-workers",
@@ -303,8 +321,15 @@ def parameter_parser():
         old_flags=("--v9-candidate-cap",),
         dest="v9_candidate_cap",
         type=int,
-        default=8,
-        help="Per-row real-target candidate column cap q used by gpu_refine.",
+        default=0,
+        help="Per-row real-target candidate column cap used by gpu_refine; <=0 uses --gpu-branch-width (W in Algorithm 3).",
+    )
+    parser.add_argument(
+        "--gpu-ub-prune",
+        dest="v9_ub_prune",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prune search actions whose admissible lower bound >= incumbent best_ub in gpu_refine.",
     )
     add_arg(
         "--gpu-max-search-depth",
@@ -387,7 +412,13 @@ def parameter_parser():
             "alternating_row_col_top1_n2",
             "alternating_col_row_top1_n2",
         ],
-        default="global_n3",
+        default="row_top1_unique_n2",
+    )
+    parser.add_argument(
+        "--repair-max-rounds",
+        type=int,
+        default=6,
+        help="Maximum global-greedy repair rounds R_rep after row-top1 conflict resolution before ascending-index fallback (paper Appendix A.2 default 6; <0 disables the cap).",
     )
 
     parser.add_argument("--match-label-weight", type=float, default=1.0)
@@ -409,15 +440,15 @@ def parameter_parser():
     parser.add_argument(
         "--reverse-row-top1-repair-mode",
         choices=["final_step", "every_step"],
-        default="final_step",
-        help="When using row_top1_unique_n2 reverse decoding, repair only the final reverse step or every reverse step.",
+        default="every_step",
+        help="When using row_top1_unique_n2 reverse decoding, repair every reverse step (Algorithm 1) or only the final step.",
     )
     parser.add_argument(
         "--diagnostic-rowtop1-global-overlap",
         action="store_true",
         help="When using row_top1_unique_n2, also decode global_n3 at each reverse step and report overlap with unrepaired Row-top1.",
     )
-    parser.add_argument("--renoise-mode", choices=["stochastic", "topk", "none"], default="stochastic")
+    parser.add_argument("--renoise-mode", choices=["bernoulli_drop", "stochastic", "topk", "none"], default="stochastic")
     parser.add_argument("--blockwise-renoise-mode", choices=["fixed_count", "bernoulli_drop"], default="fixed_count", help="For blockwise_autoregressive reverse only: fixed-count legacy re-noise or independent one-way Bernoulli drop on newly decoded edges. Locked edges remain 1.")
     parser.add_argument("--renoise-temperature", type=float, default=1.0)
 

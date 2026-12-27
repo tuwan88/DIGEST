@@ -295,6 +295,62 @@ void Application::preprocess() {
 	}
 }
 
+void Application::set_anchors(const std::vector<std::pair<ui, ui> > &raw_anchors) {
+	anchors.clear();
+	if(raw_anchors.empty() || q_n == 0 || g_n == 0) return;
+	std::vector<char> used_u(q_n, 0), used_v(g_n, 0);
+	for(size_t i = 0; i < raw_anchors.size(); ++i) {
+		ui u = q_g_swapped ? raw_anchors[i].second : raw_anchors[i].first;
+		ui v = q_g_swapped ? raw_anchors[i].first : raw_anchors[i].second;
+		if(u >= q_n || v >= g_n) continue;
+		if(used_u[u] || used_v[v]) continue;
+		used_u[u] = 1;
+		used_v[v] = 1;
+		anchors.pb(mp(u, v));
+	}
+}
+
+void Application::set_incumbent(const std::vector<std::pair<ui, ui> > &raw_pairs, int incumbent_ged_hint) {
+	if(q_n == 0 || g_n == 0) return;
+	if(raw_pairs.size() == q_n) {
+		std::vector<ui> cand_bx(q_n, g_n);
+		std::vector<char> used_v(g_n, 0);
+		bool ok = true;
+		for(size_t i = 0; i < raw_pairs.size(); ++i) {
+			ui u = q_g_swapped ? raw_pairs[i].second : raw_pairs[i].first;
+			ui v = q_g_swapped ? raw_pairs[i].first : raw_pairs[i].second;
+			if(u >= q_n || v >= g_n || cand_bx[u] != g_n || used_v[v]) { ok = false; break; }
+			cand_bx[u] = v;
+			used_v[v] = 1;
+		}
+		if(ok) {
+			ui *py = new ui[g_n];
+			for(ui i = 0; i < g_n; ++i) py[i] = q_n;
+			for(ui i = 0; i < q_n; ++i) py[cand_bx[i]] = i;
+			ui ged = g_n - q_n;
+			for(ui i = 0; i < q_n; ++i) if(q_vlabels[i] != g_vlabels[cand_bx[i]]) ++ged;
+			ged += q_starts[q_n] / 2;
+			for(ui i = 0; i < g_n; ++i) for(ui j = g_starts[i]; j < g_starts[i + 1]; ++j) {
+				ui v = g_edges[j];
+				if(v < i) continue;
+				++ged;
+				if(py[i] >= q_n || py[v] >= q_n) continue;
+				if(q_matrix[py[i] * q_n + py[v]] == g_elabels[j]) ged -= 2;
+				else if(q_matrix[py[i] * q_n + py[v]] < elabels_n) --ged;
+			}
+			delete[] py;
+			if(ged <= verify_upper_bound && ged < upper_bound) {
+				upper_bound = ged;
+				for(ui i = 0; i < q_n; ++i) BX[i] = cand_bx[i];
+			}
+			return;
+		}
+	}
+	if(incumbent_ged_hint >= 0 && (ui)incumbent_ged_hint <= verify_upper_bound && (ui)incumbent_ged_hint + 1 < upper_bound) {
+		upper_bound = (ui)incumbent_ged_hint + 1;
+	}
+}
+
 ui Application::relabel(ui len1, ui *array1, ui len2, ui *array2) {
 	vector<ui> labels;
 	labels.reserve(len1+len2);
@@ -421,19 +477,73 @@ ui Application::DFS(State *node) {
 
 ui Application::AStar(vector<pair<ui,ui> > *mapping_ptr, int *lb_ptr) {
 	if(MO == NULL) compute_mapping_order();
+	State full;
+	State *anchor_tail = NULL;
+	if(!anchors.empty()) {
+		for(ui l = 0; l < (ui)anchors.size(); ++l) {
+			State *st = get_a_new_state_node();
+			st->parent = anchor_tail;
+			st->pre_sibling = NULL;
+			st->level = (ushort)l;
+			st->image = (ushort)anchors[l].second;
+			st->cs_cnt = 2;
+#ifdef _EXPAND_ALL_
+			st->siblings = NULL;
+			st->siblings_n = 0;
+#endif
+			compute_mapped_cost(st);
+			st->lower_bound = st->mapped_cost;
+			anchor_tail = st;
+		}
+		if((ui)anchors.size() >= q_n) {
+			std::vector<ui> cand_bx(q_n, g_n);
+			for(ui l = 0; l < q_n; ++l) cand_bx[MO[l]] = anchors[l].second;
+			ui *py = new ui[g_n];
+			for(ui i = 0; i < g_n; ++i) py[i] = q_n;
+			for(ui i = 0; i < q_n; ++i) py[cand_bx[i]] = i;
+			ui ged = g_n - q_n;
+			for(ui i = 0; i < q_n; ++i) if(q_vlabels[i] != g_vlabels[cand_bx[i]]) ++ged;
+			ged += q_starts[q_n] / 2;
+			for(ui i = 0; i < g_n; ++i) for(ui j = g_starts[i]; j < g_starts[i + 1]; ++j) {
+				ui v = g_edges[j];
+				if(v < i) continue;
+				++ged;
+				if(py[i] >= q_n || py[v] >= q_n) continue;
+				if(q_matrix[py[i] * q_n + py[v]] == g_elabels[j]) ged -= 2;
+				else if(q_matrix[py[i] * q_n + py[v]] < elabels_n) --ged;
+			}
+			delete[] py;
+			if(ged < upper_bound) {
+				upper_bound = ged;
+				for(ui i = 0; i < q_n; ++i) BX[i] = cand_bx[i];
+			}
+			return upper_bound;
+		}
+		if((ui)anchors.size() == search_n) {
+			extend_to_full_mapping(anchor_tail, &full);
+			return upper_bound;
+		}
+	}
+
 	State *root = get_a_new_state_node();
 	root->cs_cnt = 0;
 #ifdef _EXPAND_ALL_
 	root->siblings = get_a_new_siblings_node();
 #endif
-	generate_best_extension(NULL, root);
+	generate_best_extension(anchor_tail, root);
 	vector<State*> heap;
-	ui heap_n = 1;
-	heap.pb(root);
+	ui heap_n = 0;
+	if(root->image < g_n && root->lower_bound < upper_bound) {
+		add_to_heap(root, heap_n, heap);
+	} else {
+#ifdef _EXPAND_ALL_
+		put_a_sibling_to_pool(root->siblings);
+		root->siblings = NULL;
+#endif
+		put_a_state_to_pool(root);
+	}
 
 	if(mapping_ptr != NULL&&lb_ptr == NULL) printf("WA input for AStar\n");
-
-	State full;
 #ifndef NDEBUG
 	ui *cnt = new ui[q_n+g_n+q_starts[q_n]+g_starts[g_n]];
 	memset(cnt, 0, sizeof(ui)*(q_n+g_n+q_starts[q_n]+g_starts[g_n]));
@@ -676,16 +786,39 @@ void Application::compute_mapping_order() {
 	//for(ui i = 0;i < q_n;i ++) MO[i] = i;
 #endif
 
+	if(!anchors.empty()) {
+		std::vector<char> is_anch(q_n, 0);
+		std::vector<ui> new_mo;
+		new_mo.reserve(q_n);
+		for(size_t i = 0; i < anchors.size(); ++i) {
+			is_anch[anchors[i].first] = 1;
+			new_mo.pb(anchors[i].first);
+		}
+		for(ui i = 0; i < q_n; ++i) {
+			if(!is_anch[MO[i]]) new_mo.pb(MO[i]);
+		}
+		for(ui i = 0; i < q_n; ++i) MO[i] = new_mo[i];
+	}
+
 	for(ui i = 0;i < q_n;i ++) pos[MO[i]] = i;
 	ui edges_cnt = 0;
-	for(ui i = 0;i < q_n;i ++) {
-		ui u = MO[i];
-		for(ui j = q_starts[u];j < q_starts[u+1];j ++) if(pos[q_edges[j]] > i) edges_cnt += 2;
-		//if(edges_cnt >= q_starts[q_n]) printf("%d %d\n", edges_cnt, q_starts[q_n]);
-		if(edges_cnt == q_starts[q_n]) {
-			search_n = i+1;
-			break;
+	search_n = q_n;
+	if(q_starts[q_n] == 0) {
+		search_n = 0;
+	} else {
+		for(ui i = 0;i < q_n;i ++) {
+			ui u = MO[i];
+			for(ui j = q_starts[u];j < q_starts[u+1];j ++) if(pos[q_edges[j]] > i) edges_cnt += 2;
+			if(edges_cnt == q_starts[q_n]) {
+				search_n = i+1;
+				break;
+			}
 		}
+	}
+	if(!anchors.empty() && search_n < (ui)anchors.size()) {
+		search_n = (ui)anchors.size();
+	} else if(anchors.empty() && search_n == 0 && q_n > 0) {
+		search_n = 1;
 	}
 
 	search_n_for_IS = search_n;

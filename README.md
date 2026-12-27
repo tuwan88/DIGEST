@@ -1,6 +1,6 @@
 # DIGEST
 
-Code for training and evaluating the dense and disjoint model variants.
+Code for training and evaluating DIGEST (partial-matching diffusion + tensor-native bounded beam search).
 
 ## Setup
 
@@ -23,7 +23,18 @@ python -c "import torch, torch_geometric, torch_scatter, torch_sparse; print('Py
 
 ## Data
 
-Datasets
+Unpack the bundled `DIGEST-datasets.zip` archive into `artifacts/data/`:
+
+```bash
+python -c "import zipfile, tarfile, io, pathlib; root=pathlib.Path('artifacts/data'); root.mkdir(parents=True, exist_ok=True); zf=zipfile.ZipFile('DIGEST-datasets.zip'); [tarfile.open(fileobj=io.BytesIO(zf.read(n)), mode='r:gz').extractall(root) for n in zf.namelist()]"
+```
+
+Also build the external `App-BMao` binary if running `App-BMao` baselines or external refinement:
+
+```bash
+bash scripts/build_ittnotify_stub.sh
+(cd third_party/App-BMao-tlimited_main_table && mkdir -p .obj && make)
+```
 
 ## Training
 

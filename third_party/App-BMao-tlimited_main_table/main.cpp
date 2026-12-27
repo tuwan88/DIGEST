@@ -106,6 +106,18 @@ ui load_db(const char *file_name, vector<Graph*> &graphs, map<string,ui> &vM, ma
 	return max_n;
 }
 
+static void load_pairs_file(const std::string &file_name, std::vector<std::pair<ui, ui> > &pairs) {
+	pairs.clear();
+	if(file_name.empty()) return;
+	FILE *fin = fopen(file_name.c_str(), "r");
+	if(fin == NULL) return;
+	unsigned int u = 0, v = 0;
+	while(fscanf(fin, "%u%u", &u, &v) == 2) {
+		pairs.pb(mp((ui)u, (ui)v));
+	}
+	fclose(fin);
+}
+
 void generate_queries(const vector<Graph *> &db, vector<ui> &queries, ui q_n) {
 	assert(!db.empty());
 	srand(time(NULL));
@@ -136,8 +148,8 @@ int main(int argc, char *argv[]) {
 
 	print_usage();
 
-	string mode, paradigm, lower_bound;
-	int threshold = -1, stop = -1;
+	string mode, paradigm, lower_bound, anchor_file, incumbent_file;
+	int threshold = -1, stop = -1, incumbent_ged = -1;
 	bool print_ged = false;
 	bool print_matching_flag = false;
 
@@ -150,6 +162,9 @@ int main(int argc, char *argv[]) {
 	auto lower_bound_option = op.add<Value<string>>("l", "lower_bound", "\'lower bound method\' (LSa | BMao | BMa)", "BMao", &lower_bound);
 	auto threshold_option = op.add<Value<int>>("t", "threshold", "\'threshold for GED verification; if not provided, then GED computation", -1, &threshold);
 	auto stop_option = op.add<Value<int>>("k", "stop", "\'stop the search after k state expansions; if not provided, then traverse the whole search space", -1, &stop);
+	auto anchor_option = op.add<Value<string>>("a", "anchor", "\'optional anchor pairs file\'", "", &anchor_file);
+	auto incumbent_option = op.add<Value<string>>("", "incumbent", "\'optional incumbent matching file\'", "", &incumbent_file);
+	auto incumbent_ged_option = op.add<Value<int>>("", "incumbent-ged", "\'optional incumbent GED hint\'", -1, &incumbent_ged);
 	op.add<Switch>("g", "ged", "\'print_ged\'", &print_ged);
 	op.add<Switch>("x", "matching", "\'print_matching\'", &print_matching_flag);
 
@@ -213,6 +228,9 @@ int main(int argc, char *argv[]) {
 	}
 
 	Timer t;
+	std::vector<std::pair<ui, ui> > anchor_pairs, incumbent_pairs;
+	if(!anchor_file.empty()) load_pairs_file(anchor_file, anchor_pairs);
+	if(!incumbent_file.empty()) load_pairs_file(incumbent_file, incumbent_pairs);
 
 	if(strcmp(mode.c_str(), "pair") == 0) {
 		long long time1 = 0, cnt1 = 0, ss1 = 0;
@@ -240,6 +258,8 @@ int main(int argc, char *argv[]) {
 			Timer t1;
 			Application *app = new Application(verify_upper_bound, lower_bound.c_str(), stop);
 			app->init(db[i], queries[i]);
+			if(!anchor_pairs.empty() && queries.size() == 1) app->set_anchors(anchor_pairs);
+			if((!incumbent_pairs.empty() || incumbent_ged >= 0) && queries.size() == 1) app->set_incumbent(incumbent_pairs, incumbent_ged);
 			int res = INF;
 			if(strcmp(paradigm.c_str(), "astar") == 0) res = app->AStar();
 			else res = app->DFS(NULL);

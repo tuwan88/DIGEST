@@ -1,3 +1,4 @@
+import itertools
 import json
 import math
 import os
@@ -338,6 +339,7 @@ class DenseLightGTDiffMatchDenseIO(torch.nn.Module):
         self.dense_topk_force_current_matching = bool(
             getattr(self.args, "dense_topk_force_current_matching", True)
         )
+        self.dense_layer_update_order = str(getattr(self.args, "dense_layer_update_order", "legacy"))
         self.last_dense_topk_stats = None
 
         self.conv_layers = torch.nn.ModuleList()
@@ -369,6 +371,7 @@ class DenseLightGTDiffMatchDenseIO(torch.nn.Module):
                     edge_dim=pair_in_dim,
                     num_heads=self._get_heads_for_dim(self.hidden_dims[layer_idx]),
                     dropout=self.dropout,
+                    update_order=self.dense_layer_update_order,
                 )
             )
 
@@ -501,9 +504,21 @@ class DenseLightGTDiffMatchDenseIO(torch.nn.Module):
                 dh = self.cross_layers[layer_idx].head_dim
                 q1 = self.cross_layers[layer_idx].q_proj(features1).view(features1.shape[0], features1.shape[1], h, dh)
                 k2 = self.cross_layers[layer_idx].k_proj(features2).view(features2.shape[0], features2.shape[1], h, dh)
+                edge_for_layer = edge_pair
+                edge_already_projected = False
+                if self.dense_topk_score_source == "attn_bias":
+                    edge_for_layer = self.cross_layers[layer_idx].project_edge(edge_pair)
+                    edge_for_layer = edge_for_layer * pair_mask.unsqueeze(-1).to(edge_for_layer.dtype)
+                    edge_already_projected = True
                 with torch.no_grad():
                     if self.dense_topk_score_source == "z_l2":
                         score_pair = torch.linalg.vector_norm(edge_pair, ord=2, dim=-1)
+                    elif self.dense_topk_score_source == "attn_bias":
+                        score = torch.einsum("bihd,bjhd->bhij", q1, k2) * self.cross_layers[layer_idx].scale
+                        score = score + self.cross_layers[layer_idx].edge_bias(edge_for_layer.detach()).permute(0, 3, 1, 2)
+                        if time_emb is not None:
+                            score = score + self.cross_layers[layer_idx].time_bias(time_emb.detach())[:, :, None, None]
+                        score_pair = score.mean(dim=1)
                     else:
                         score = torch.einsum("bihd,bjhd->bhij", q1, k2) * self.cross_layers[layer_idx].scale
                         if self.dense_topk_score_source == "qk_max":
@@ -525,11 +540,11 @@ class DenseLightGTDiffMatchDenseIO(torch.nn.Module):
                 features1, features2, edge_pair = self.cross_layers[layer_idx](
                     x1=features1,
                     x2=features2,
-                    edge_pair=edge_pair,
+                    edge_pair=edge_for_layer,
                     mask1=mask1,
                     mask2=mask2,
                     time_emb=time_emb,
-                    edge_is_projected=False,
+                    edge_is_projected=edge_already_projected,
                     candidate_mask=candidate_mask,
                     precomputed_q1=q1,
                     precomputed_k2=k2,
@@ -573,7 +588,10 @@ class StreamingAppBmaoPostprocessor:
             getattr(trainer.args, "app_bmao_search_backend", "external_app_bmao")
         )
         self.model_dir = str(Path(self.ged_bin).resolve().parent)
-        self.dataset_root, _resolved_dataset_name = resolve_dataset_root(trainer.data_path, trainer.args.dataset)
+        if getattr(trainer.args, "fixed_pair_root", None):
+            self.dataset_root = None
+        else:
+            self.dataset_root, _resolved_dataset_name = resolve_dataset_root(trainer.data_path, trainer.args.dataset)
         self.stdin_enable = bool(getattr(trainer.args, "app_bmao_stdin_enable", False))
         self.diffusion_ub_enable = bool(getattr(trainer.args, "app_bmao_diffusion_ub_enable", False))
         self.disable_incumbent_ub = bool(getattr(trainer.args, "app_bmao_disable_incumbent_ub", False))
@@ -608,10 +626,16 @@ class StreamingAppBmaoPostprocessor:
             cached = self.graph_cache.get(graph_id)
             if cached is not None:
                 return cached
-            graph_json_path = self.trainer._resolve_graph_json_path(self.dataset_root, graph_id)
-            with graph_json_path.open("r", encoding="utf-8") as handle:
-                graph_obj = json.load(handle)
-            graph_text = self.trainer._render_graph_entry_from_json(graph_obj, graph_id)
+            if getattr(self.trainer.args, "fixed_pair_root", None) and hasattr(self.trainer, "graphs") and 0 <= int(graph_id) < len(self.trainer.graphs):
+                graph_obj = self.trainer.graphs[int(graph_id)]
+                graph_text = self.trainer._render_graph_entry_from_json(graph_obj, graph_id)
+            elif getattr(self.trainer.args, "fixed_pair_root", None) and hasattr(self.trainer, "ged_adj"):
+                graph_text = self.trainer._render_graph_entry_from_runtime_tensors(graph_id)
+            else:
+                graph_json_path = self.trainer._resolve_graph_json_path(self.dataset_root, graph_id)
+                with graph_json_path.open("r", encoding="utf-8") as handle:
+                    graph_obj = json.load(handle)
+                graph_text = self.trainer._render_graph_entry_from_json(graph_obj, graph_id)
             if self.stdin_enable:
                 self.graph_cache[graph_id] = graph_text
                 return graph_text
@@ -1092,6 +1116,19 @@ class TrainerDense(object):
 
     @staticmethod
     def _load_fixed_text_graph(path, gid):
+        if str(path).endswith(".json"):
+            with open(path, "r", encoding="utf-8") as handle:
+                obj = json.load(handle)
+            n = int(obj["n"])
+            raw_edges = obj.get("graph", [])
+            edges = [[int(u), int(v)] for u, v in raw_edges]
+            m = int(obj.get("m", len(edges)))
+            if m != len(edges):
+                m = len(edges)
+            raw_labels = obj.get("labels")
+            if raw_labels is None:
+                return {"gid": int(gid), "n": n, "m": m, "labels": [0] * n, "graph": edges, "fixed_feature_dim": 0, "unlabeled": True}
+            return {"gid": int(gid), "n": n, "m": m, "labels": [int(x) for x in raw_labels], "graph": edges, "fixed_feature_dim": 0}
         with open(path, "r", encoding="utf-8") as handle:
             header = handle.readline().strip().split()
             if len(header) < 2:
@@ -1173,19 +1210,32 @@ class TrainerDense(object):
             raise FileNotFoundError(f"No fixed-pair rows found under {dataset_root}")
 
         fixed_feature_dim = 0
+        explicit_label_map = None
+        labels_json_path = dataset_root / "labels.json"
+        if labels_json_path.is_file():
+            try:
+                raw_lmap = json.loads(labels_json_path.read_text(encoding="utf-8"))
+                if isinstance(raw_lmap, dict) and raw_lmap:
+                    explicit_label_map = {int(k): int(v) for k, v in raw_lmap.items()}
+                    fixed_feature_dim = len(explicit_label_map)
+            except Exception:
+                explicit_label_map = None
         summary_path = dataset_root / "summary.json"
         if summary_path.is_file():
             try:
                 summary = json.loads(summary_path.read_text(encoding="utf-8"))
-                fixed_feature_dim = int(summary.get("feature_dim") or len(summary.get("label_map", {})) or 0)
+                if explicit_label_map is None and isinstance(summary.get("label_map"), dict) and summary["label_map"]:
+                    explicit_label_map = {int(k): int(v) for k, v in summary["label_map"].items()}
+                fixed_feature_dim = max(fixed_feature_dim, int(summary.get("feature_dim") or len(summary.get("label_map", {})) or 0))
             except Exception:
-                fixed_feature_dim = 0
+                pass
 
         self.fixed_pair_rows = rows
         self.fixed_graph_key_to_index = {}
         self.fixed_index_to_graph_key = []
         self.graphs = []
         label_values = set()
+        all_unlabeled = True
         for graph_key in graph_keys:
             graph_path = self._fixed_graph_local_path(str(dataset_root), graph_key)
             if not os.path.isfile(graph_path):
@@ -1195,24 +1245,36 @@ class TrainerDense(object):
             self.fixed_graph_key_to_index[graph_key] = graph_idx
             self.fixed_index_to_graph_key.append(graph_key)
             self.graphs.append(graph)
+            if not graph.get("unlabeled", False):
+                all_unlabeled = False
             label_values.update(int(label) for label in graph["labels"])
             fixed_feature_dim = max(fixed_feature_dim, int(graph.get("fixed_feature_dim", 0) or 0))
 
-        if fixed_feature_dim > 0:
-            sorted_labels = list(range(fixed_feature_dim))
+        if all_unlabeled and explicit_label_map is None and fixed_feature_dim <= 1:
+            feature_dim = 1
+            self.global_labels = {"0": 0}
+            self.features = [[[2.0] for _ in range(g["n"])] for g in self.graphs]
         else:
-            sorted_labels = sorted(label_values) if label_values else [0]
-        label_to_index = {label: idx for idx, label in enumerate(sorted_labels)}
-        feature_dim = len(sorted_labels)
-        self.global_labels = {str(label): idx for label, idx in label_to_index.items()}
-        self.features = []
-        for graph in self.graphs:
-            graph_features = []
-            for label in graph["labels"]:
-                onehot = [0.0] * feature_dim
-                onehot[label_to_index[int(label)]] = 1.0
-                graph_features.append(onehot)
-            self.features.append(graph_features)
+            if explicit_label_map is not None and all(int(lbl) in explicit_label_map for lbl in label_values):
+                label_to_index = explicit_label_map
+                feature_dim = max(fixed_feature_dim, max(label_to_index.values(), default=-1) + 1)
+            elif fixed_feature_dim > 0 and max(label_values, default=-1) < fixed_feature_dim and min(label_values, default=0) >= 0:
+                sorted_labels = list(range(fixed_feature_dim))
+                label_to_index = {label: idx for idx, label in enumerate(sorted_labels)}
+                feature_dim = len(sorted_labels)
+            else:
+                sorted_labels = sorted(label_values) if label_values else [0]
+                label_to_index = {label: idx for idx, label in enumerate(sorted_labels)}
+                feature_dim = len(sorted_labels)
+            self.global_labels = {str(label): idx for label, idx in label_to_index.items()}
+            self.features = []
+            for graph in self.graphs:
+                graph_features = []
+                for label in graph["labels"]:
+                    onehot = [0.0] * feature_dim
+                    onehot[label_to_index[int(label)]] = 1.0
+                    graph_features.append(onehot)
+                self.features.append(graph_features)
 
         self.train_num = sum(1 for key in graph_keys if key.startswith("train/"))
         self.val_num = 0
@@ -1655,7 +1717,10 @@ class TrainerDense(object):
             lr=self.args.learning_rate,
             weight_decay=self.args.weight_decay,
         )
-        self.diffusion = CategoricalDiffusion(T=self.args.diffusion_steps)
+        self.diffusion = CategoricalDiffusion(
+            T=self.args.diffusion_steps,
+            absorbing=(str(getattr(self.args, "diffusion_mechanism", "partialdiff")) != "diffged"),
+        )
 
     def _graph_index_pool_for_split(self, split_name):
         train_end = self.train_num
@@ -1734,20 +1799,25 @@ class TrainerDense(object):
                 split_name = str(row.get("benchmark_split", "test"))
                 if split_name not in split_specs:
                     raise ValueError(f"Unknown fixed-pair split: {split_name}")
-                split_specs[split_name].append((2, id_1, id_2, float(row["ged"]), row.get("node_mapping_pairs", [])))
+                ged_val = float(row["ged"]) if row.get("ged") is not None else float("nan")
+                split_specs[split_name].append((2, id_1, id_2, ged_val, row.get("node_mapping_pairs", [])))
             if missing:
                 raise ValueError("Fixed-pair rows reference missing graph keys: {}".format(missing[:5]))
             self.training_graphs = DensePairDataset(self, split_specs["train"])
             self.val_graphs = DensePairDataset(self, split_specs["val"])
             self.testing_graphs = DensePairDataset(self, split_specs["test"])
-            self.testing_graphs_small = DensePairDataset(
-                self,
-                [spec for spec, row in zip(split_specs["test"], [r for r in self.fixed_pair_rows if r.get("benchmark_split", "test") == "test"]) if row.get("pair_type") == "small"],
-            )
-            self.testing_graphs_large = DensePairDataset(
-                self,
-                [spec for spec, row in zip(split_specs["test"], [r for r in self.fixed_pair_rows if r.get("benchmark_split", "test") == "test"]) if row.get("pair_type") == "large"],
-            )
+            test_rows = [r for r in self.fixed_pair_rows if r.get("benchmark_split", "test") == "test" and self.fixed_graph_key_to_index.get(str(r["graph_1"])) is not None and self.fixed_graph_key_to_index.get(str(r["graph_2"])) is not None]
+            small_specs = []
+            large_specs = []
+            for spec, row in zip(split_specs["test"], test_rows):
+                ptype = row.get("pair_type")
+                is_small = (ptype == "small") if ptype in {"small", "large"} else (max(int(self.gn[spec[1]]), int(self.gn[spec[2]])) <= 10)
+                if is_small:
+                    small_specs.append(spec)
+                else:
+                    large_specs.append(spec)
+            self.testing_graphs_small = DensePairDataset(self, small_specs)
+            self.testing_graphs_large = DensePairDataset(self, large_specs)
             print(
                 "Use fixed graph pairs: train={} val={} test={} small={} large={}.".format(
                     len(self.training_graphs),
@@ -1790,8 +1860,14 @@ class TrainerDense(object):
             self.training_graphs = DensePairDataset(self, training_specs)
             self.val_graphs = DensePairDataset(self, val_specs)
             self.testing_graphs = DensePairDataset(self, testing_specs)
-            self.testing_graphs_small = DensePairDataset(self, testing_specs)
-            self.testing_graphs_large = DensePairDataset(self, testing_specs)
+            self.testing_graphs_small = DensePairDataset(
+                self,
+                [spec for spec in testing_specs if max(int(self.gn[spec[1]]), int(self.gn[spec[2]])) <= 10],
+            )
+            self.testing_graphs_large = DensePairDataset(
+                self,
+                [spec for spec in testing_specs if max(int(self.gn[spec[1]]), int(self.gn[spec[2]])) > 10],
+            )
             return
 
         training_specs = []
@@ -1838,9 +1914,10 @@ class TrainerDense(object):
         self.testing_graphs_small = DensePairDataset(self, [spec for spec in testing_specs if spec[0] == 0])
         self.testing_graphs_large = DensePairDataset(self, [spec for spec in testing_specs if spec[0] == 1])
 
-    def _make_testing_dataloader(self, dataset):
+    def _make_testing_dataloader(self, dataset, batch_size=None):
+        resolved_batch_size = int(batch_size) if (batch_size is not None and int(batch_size) > 0) else int(self.args.test_batch_size)
         if getattr(self.args, "test_batch_size_bucketing", False):
-            batch_sampler = TestSizeBucketedBatchSampler(dataset, self.args.test_batch_size, getattr(self.args, "test_nodes", 0))
+            batch_sampler = TestSizeBucketedBatchSampler(dataset, resolved_batch_size, getattr(self.args, "test_nodes", 0))
             return DataLoader(
                 dataset,
                 batch_sampler=batch_sampler,
@@ -1849,7 +1926,7 @@ class TrainerDense(object):
             )
         return DataLoader(
             dataset,
-            batch_size=self.args.test_batch_size,
+            batch_size=resolved_batch_size,
             shuffle=False,
             num_workers=self.args.num_workers,
             collate_fn=self.dense_collate,
@@ -1865,8 +1942,14 @@ class TrainerDense(object):
         )
         self.val_data_loader = self._make_testing_dataloader(self.val_graphs)
         self.testing_data_loader = self._make_testing_dataloader(self.testing_graphs)
-        self.testing_data_small_loader = self._make_testing_dataloader(self.testing_graphs_small)
-        self.testing_data_large_loader = self._make_testing_dataloader(self.testing_graphs_large)
+        self.testing_data_small_loader = self._make_testing_dataloader(
+            self.testing_graphs_small,
+            batch_size=getattr(self.args, "test_batch_size_small", 0),
+        )
+        self.testing_data_large_loader = self._make_testing_dataloader(
+            self.testing_graphs_large,
+            batch_size=getattr(self.args, "test_batch_size_large", 0),
+        )
 
     def dense_mapping_loss(self, pred_logits, gt_matching, pair_mask):
         loss = F.binary_cross_entropy_with_logits(pred_logits, gt_matching, reduction="none")
@@ -1885,7 +1968,7 @@ class TrainerDense(object):
             gt_matching = pair_matchings[batch_idx]
             positive_idx = torch.nonzero(gt_matching > 0.5, as_tuple=False)
             keep_ratio = self.partialdiff_keep_ratio(pair_t)
-            if str(getattr(self.args, "partialdiff_noise_mode", "fixed_count")) == "bernoulli_drop":
+            if str(getattr(self.args, "partialdiff_noise_mode", "bernoulli_drop")) == "bernoulli_drop":
                 # Independent one-way Bernoulli corruption: only existing 1-edges can survive.
                 keep_mask = torch.rand(positive_idx.shape[0], device=gt_matching.device) < keep_ratio
                 kept_edges = positive_idx[keep_mask]
@@ -1906,7 +1989,7 @@ class TrainerDense(object):
 
     def partialdiff_keep_ratio(self, t):
         """Return the GT-edge survival probability used by PartialDiff."""
-        if str(getattr(self.args, "partialdiff_keep_schedule", "linear")) == "alpha_bar":
+        if str(getattr(self.args, "partialdiff_keep_schedule", "alpha_bar")) == "alpha_bar":
             return float(self.diffusion.alpha_bar[int(t)])
         return float(self.diffusion.keep_ratio(t))
 
@@ -2093,24 +2176,44 @@ class TrainerDense(object):
             raise RuntimeError("blockwise_autoregressive decode produced an invalid matching: a column was matched multiple times.")
 
     @staticmethod
-    def batched_repair_matching_completion(score_matrices, partial_matchings, full_sizes):
-        num_pairs, _, n2 = score_matrices.shape
-        if num_pairs == 0:
+    def batched_repair_matching_completion(score_matrices, partial_matchings, full_sizes, max_rounds=6, pair_mask=None):
+        num_pairs, n1, n2 = score_matrices.shape
+        if num_pairs == 0 or n1 == 0 or n2 == 0:
             return partial_matchings
 
+        device = score_matrices.device
         decoded = partial_matchings.clone()
         selected = decoded > 0.5
-        selected_counts = selected.reshape(num_pairs, -1).sum(dim=1)
-        full_sizes = full_sizes.to(device=score_matrices.device, dtype=torch.long)
-        work_scores = score_matrices.clone()
-        row_taken = selected.any(dim=2)
-        col_taken = selected.any(dim=1)
+        selected_counts = selected.reshape(num_pairs, -1).sum(dim=1).long()
+        if torch.is_tensor(full_sizes):
+            full_sizes = full_sizes.to(device=device, dtype=torch.long).view(-1)
+        else:
+            full_sizes = torch.full((num_pairs,), int(full_sizes), device=device, dtype=torch.long)
+
+        if pair_mask is not None:
+            valid_rows = pair_mask.any(dim=2)
+            valid_cols = pair_mask.any(dim=1)
+        else:
+            valid_rows = torch.isfinite(score_matrices).any(dim=2) | selected.any(dim=2)
+            valid_cols = torch.isfinite(score_matrices).any(dim=1) | selected.any(dim=1)
+        full_sizes = torch.minimum(full_sizes, torch.minimum(valid_rows.sum(dim=1), valid_cols.sum(dim=1)))
+
+        row_taken = selected.any(dim=2) | (~valid_rows)
+        col_taken = selected.any(dim=1) | (~valid_cols)
+        work_scores = torch.where(
+            torch.isnan(score_matrices),
+            torch.full_like(score_matrices, torch.finfo(score_matrices.dtype).min),
+            score_matrices,
+        )
+        if pair_mask is not None:
+            work_scores = work_scores.masked_fill(~pair_mask, float("-inf"))
         work_scores = work_scores.masked_fill(row_taken.unsqueeze(2), float("-inf"))
         work_scores = work_scores.masked_fill(col_taken.unsqueeze(1), float("-inf"))
 
-        batch_idx = torch.arange(num_pairs, device=score_matrices.device)
-        max_steps = int(full_sizes.max().item()) if full_sizes.numel() > 0 else 0
-        for _ in range(max_steps):
+        batch_idx = torch.arange(num_pairs, device=device, dtype=torch.long)
+        rem_max = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
+        repair_limit = rem_max if int(max_rounds) < 0 else min(rem_max, int(max_rounds))
+        for _ in range(repair_limit):
             active = selected_counts < full_sizes
             if not bool(active.any()):
                 break
@@ -2123,12 +2226,30 @@ class TrainerDense(object):
             rows = argmax_result // n2
             cols = argmax_result % n2
             valid_batch = batch_idx[active]
-            valid_rows = rows[active]
-            valid_cols = cols[active]
-            decoded[valid_batch, valid_rows, valid_cols] = 1.0
-            work_scores[valid_batch, valid_rows, :] = float("-inf")
-            work_scores[valid_batch, :, valid_cols] = float("-inf")
+            valid_rows_sel = rows[active]
+            valid_cols_sel = cols[active]
+            decoded[valid_batch, valid_rows_sel, valid_cols_sel] = 1.0
+            row_taken[valid_batch, valid_rows_sel] = True
+            col_taken[valid_batch, valid_cols_sel] = True
+            work_scores[valid_batch, valid_rows_sel, :] = float("-inf")
+            work_scores[valid_batch, :, valid_cols_sel] = float("-inf")
             selected_counts[valid_batch] += 1
+
+        # Appendix A.2 deterministic ascending-index batched fallback in O(n1 + n2).
+        left = (full_sizes - selected_counts).clamp_min(0)
+        if bool((left > 0).any()):
+            free_rows = valid_rows & (~row_taken)
+            free_cols = valid_cols & (~col_taken)
+            left = torch.minimum(left, torch.minimum(free_rows.sum(dim=1), free_cols.sum(dim=1)))
+            width = int(left.max().item())
+            if width > 0:
+                row_rank = torch.cumsum(free_rows.to(dtype=torch.long), dim=1) - 1
+                col_rank = torch.cumsum(free_cols.to(dtype=torch.long), dim=1) - 1
+                free_col_compact = torch.zeros((num_pairs, width), dtype=torch.long, device=device)
+                cb_idx, cc_idx = torch.nonzero(free_cols & (col_rank < left.view(-1, 1)), as_tuple=True)
+                free_col_compact[cb_idx, col_rank[cb_idx, cc_idx]] = cc_idx
+                rb_idx, rr_idx = torch.nonzero(free_rows & (row_rank < left.view(-1, 1)), as_tuple=True)
+                decoded[rb_idx, rr_idx, free_col_compact[rb_idx, row_rank[rb_idx, rr_idx]]] = 1.0
         return decoded
 
     @staticmethod
@@ -2208,15 +2329,68 @@ class TrainerDense(object):
         seed = torch.where(seed <= 0, seed + 1, seed)
         return seed
 
-    def _deterministic_gumbel(self, pair_gid, sample_slot, step_idx, num_cols, device, dtype):
-        modulus = 2147483647
-        row_seed = (self._stable_pair_sample_seed_tensor(pair_gid, sample_slot, step_idx) % modulus).view(-1, 1)
-        col_ids = torch.arange(num_cols, device=device, dtype=torch.long).view(1, -1) + 1
-        hashed = (row_seed + col_ids * 104729 + 12345) % modulus
-        hashed = (hashed * 48271) % modulus
-        hashed = torch.bitwise_xor(hashed, torch.bitwise_right_shift(hashed, 11)) % modulus
-        hashed = (hashed * 69621 + 1) % modulus
-        uniform = (hashed.to(torch.float64) + 0.5) / float(modulus)
+    def _splitmix64_grid_uniform(self, pair_gid, sample_slot, step_idx, num_rows, num_cols, device):
+        """Batch-invariant, padding-invariant, zero-lag-correlation 64-bit SplitMix64 uniform(0, 1) per (b, r, c)."""
+        bsz = int(pair_gid.shape[0])
+        base_seed = int(getattr(self.args, "seed", 0))
+        g0 = pair_gid[:, 0].to(device=device, dtype=torch.int64).view(bsz, 1, 1)
+        g1 = pair_gid[:, 1].to(device=device, dtype=torch.int64).view(bsz, 1, 1)
+        sl = sample_slot.to(device=device, dtype=torch.int64).view(bsz, 1, 1) + 1
+        st = torch.tensor(int(step_idx) + 1 + base_seed * 1000003, device=device, dtype=torch.int64)
+        r = torch.arange(num_rows, device=device, dtype=torch.int64).view(1, num_rows, 1) + 1
+        c = torch.arange(num_cols, device=device, dtype=torch.int64).view(1, 1, num_cols) + 1
+
+        c1 = torch.tensor(2685821657736338717, device=device, dtype=torch.int64)
+        c2 = torch.tensor(1442695040888963407, device=device, dtype=torch.int64)
+        c3 = torch.tensor(2862933555777941757, device=device, dtype=torch.int64)
+        c4 = torch.tensor(6364136223846793005, device=device, dtype=torch.int64)
+        c5 = torch.tensor(3935559000370003845, device=device, dtype=torch.int64)
+        c6 = torch.tensor(7046029254386353131, device=device, dtype=torch.int64)
+
+        z = (g0 * c1) ^ (g1 * c2) ^ (sl * c3) ^ (st * c4) ^ (r * c5) ^ (c * c6)
+        z = (z ^ (torch.bitwise_right_shift(z, 30) & 0x3FFFFFFFF)) * c1
+        z = (z ^ (torch.bitwise_right_shift(z, 27) & 0x7FFFFFFFFF)) * c3
+        z = z ^ (torch.bitwise_right_shift(z, 31) & 0x1FFFFFFFF)
+        mantissa = z & 0x1FFFFFFFFFFFFF
+        u = (mantissa.to(torch.float64) + 0.5) / float(1 << 53)
+        return u.clamp_(1e-7, 1.0 - 1e-7).to(dtype=torch.float32)
+
+    def _deterministic_row_uniform(self, pair_gid, sample_slot, step_idx, num_rows, device):
+        return self._splitmix64_grid_uniform(pair_gid, sample_slot, step_idx, num_rows, 1, device).squeeze(-1)
+
+    def batched_bernoulli_drop_clean_matchings_seeded(
+        self,
+        clean_matchings,
+        keep_probability,
+        pair_gid,
+        sample_slot,
+        step_idx,
+    ):
+        """Algorithm 1 stochastic erase M_{t-1} ~ Bernoulli(M_tilde_t Q_bar_{t-1}), invariant to batch/padding."""
+        prob = float(max(0.0, min(1.0, keep_probability)))
+        if prob <= 0.0:
+            return torch.zeros_like(clean_matchings)
+        if prob >= 1.0:
+            return (clean_matchings > 0.5).to(dtype=clean_matchings.dtype)
+        uniform_grid = self._splitmix64_grid_uniform(
+            pair_gid=pair_gid,
+            sample_slot=sample_slot,
+            step_idx=step_idx,
+            num_rows=int(clean_matchings.shape[1]),
+            num_cols=int(clean_matchings.shape[2]),
+            device=clean_matchings.device,
+        )
+        return ((clean_matchings > 0.5) & (uniform_grid < prob)).to(dtype=clean_matchings.dtype)
+
+    def _deterministic_gumbel(self, pair_gid, sample_slot, step_idx, num_rows, num_cols, device, dtype):
+        uniform = self._splitmix64_grid_uniform(
+            pair_gid=pair_gid,
+            sample_slot=sample_slot,
+            step_idx=step_idx,
+            num_rows=int(num_rows),
+            num_cols=int(num_cols),
+            device=device,
+        ).reshape(int(pair_gid.shape[0]), int(num_rows) * int(num_cols))
         uniform = uniform.clamp_(1e-6, 1.0 - 1e-6).to(dtype=dtype)
         return -torch.log(-torch.log(uniform))
 
@@ -2252,7 +2426,8 @@ class TrainerDense(object):
                 pair_gid,
                 sample_slot,
                 step_idx,
-                logits.shape[1],
+                n1,
+                n2,
                 clean_matchings.device,
                 logits.dtype,
             )
@@ -2283,10 +2458,12 @@ class TrainerDense(object):
         edge_batch = batch_ids.expand_as(xt).reshape(-1)[valid]
 
         q_bar = self.diffusion.Q_bar
-        q_t_np = np.linalg.inv(q_bar[target_t.detach().cpu().numpy()]) @ q_bar[t.detach().cpu().numpy()]
+        target_np = target_t.detach().cpu().numpy()
+        source_np = t.detach().cpu().numpy()
+        q_t_np = self.diffusion.transition_matrices(target_np, source_np)
         q_t = torch.from_numpy(q_t_np).float().to(x0_pred_prob.device)
-        q_bar_source = torch.from_numpy(q_bar[t.detach().cpu().numpy()]).float().to(x0_pred_prob.device)
-        q_bar_target = torch.from_numpy(q_bar[target_t.detach().cpu().numpy()]).float().to(x0_pred_prob.device)
+        q_bar_source = torch.from_numpy(q_bar[source_np]).float().to(x0_pred_prob.device)
+        q_bar_target = torch.from_numpy(q_bar[target_np]).float().to(x0_pred_prob.device)
 
         flat_x0 = x0_pred_prob.reshape(-1, 2)[valid]
         flat_xt = F.one_hot(xt.reshape(-1)[valid].long(), num_classes=2).float()
@@ -2433,6 +2610,7 @@ class TrainerDense(object):
             "dense_topk_force_current_matching": int(getattr(self.args, "dense_topk_force_current_matching", 0)),
             "reverse_decode_mode": str(getattr(self.args, "reverse_decode_mode", "")),
             "constrained_greedy_mode": str(getattr(self.args, "constrained_greedy_mode", "")),
+            "repair_max_rounds": int(getattr(self.args, "repair_max_rounds", 6)),
             "renoise_mode": str(getattr(self.args, "renoise_mode", "")),
             "score_calibration_mode": str(getattr(self.args, "score_calibration_mode", "")),
             "max_test_pairs": int(getattr(self.args, "max_test_pairs", 0)),
@@ -2462,7 +2640,11 @@ class TrainerDense(object):
         pair_swapped=False,
     ):
         produced_ged = float(produced_ged)
-        reference_value = None if reference_ged is None else float(reference_ged)
+        reference_value = (
+            None
+            if (reference_ged is None or math.isnan(float(reference_ged)))
+            else float(reference_ged)
+        )
         comparison, better, equal, worse = self._comparison_flags(produced_ged, reference_value)
         record = {
             "dataset": self.args.dataset,
@@ -2584,12 +2766,14 @@ class TrainerDense(object):
 
         decode_scores = mapping_t.masked_fill(~pair_mask, float("-inf"))
         flat_matchings = self.batched_constrained_matching_decode_by_mode(decode_scores, max_matching_size)
-        mode_now = str(getattr(self.args, "constrained_greedy_mode", "global_n3"))
-        if mode_now == "row_top1_unique_n2":
+        mode_now = str(getattr(self.args, "constrained_greedy_mode", "row_top1_unique_n2"))
+        if self._uses_top1_decode_mode(mode_now):
             flat_matchings = self.batched_repair_matching_completion(
                 decode_scores,
                 flat_matchings,
                 max_matching_size,
+                max_rounds=int(getattr(self.args, "repair_max_rounds", 6)),
+                pair_mask=pair_mask,
             )
         flat_sample_ged = self.dense_ged_from_clean_matchings_direct(expanded_batch, flat_matchings)
         sample_ged = flat_sample_ged.view(batch_size, num_parallel_sampling)
@@ -2796,8 +2980,9 @@ class TrainerDense(object):
                                 self.timing_counts[key] += overlap_count
                                 self.timing_totals[step_key] += metric_sum
                                 self.timing_counts[step_key] += overlap_count
-            mode_now = str(getattr(self.args, "constrained_greedy_mode", "global_n3"))
-            row_top1_repair_mode = str(getattr(self.args, "reverse_row_top1_repair_mode", "final_step"))
+            mode_now = str(getattr(self.args, "constrained_greedy_mode", "row_top1_unique_n2"))
+            row_top1_repair_mode = str(getattr(self.args, "reverse_row_top1_repair_mode", "every_step"))
+            repair_max_rounds = int(getattr(self.args, "repair_max_rounds", 6))
             should_repair_reverse_row_top1 = (
                 reverse_decode_mode != "none"
                 and self._uses_top1_decode_mode(mode_now)
@@ -2809,10 +2994,14 @@ class TrainerDense(object):
                     adjusted_scores,
                     clean_matchings,
                     max_matching_size,
+                    max_rounds=repair_max_rounds,
+                    pair_mask=pair_mask,
                 )
                 repair_elapsed = self.stop_timer(repair_start)
                 self.timing_totals["partialdiff_reverse_repair_total"] += repair_elapsed
                 self.timing_counts["partialdiff_reverse_repair_total"] += 1
+                if reverse_decode_mode == "blockwise_autoregressive":
+                    blockwise_new_matchings = ((clean_matchings > 0.5) & ~previous_mask).to(dtype=adjusted_scores.dtype)
             if float(t2) == 0.0:
                 if reverse_decode_mode == "none":
                     mapping_t = self.batched_constrained_matching_decode(
@@ -2822,7 +3011,8 @@ class TrainerDense(object):
                 else:
                     mapping_t = clean_matchings
             else:
-                if str(getattr(self.args, "renoise_mode", "stochastic")) == "none":
+                renoise_mode_now = str(getattr(self.args, "renoise_mode", "bernoulli_drop"))
+                if renoise_mode_now == "none":
                     mapping_t = clean_matchings
                 else:
                     ratio = self.partialdiff_keep_ratio(t2)
@@ -2836,7 +3026,7 @@ class TrainerDense(object):
                                 blockwise_new_matchings,
                                 keep_probability,
                             )
-                        elif self.args.renoise_mode == "topk":
+                        elif renoise_mode_now == "topk":
                             sampled_new_matchings = self.batched_sample_partial_from_clean_matching_variable_size(
                                 blockwise_new_matchings,
                                 adjusted_scores,
@@ -2853,8 +3043,20 @@ class TrainerDense(object):
                             )
                         mapping_t = previous_mask.to(dtype=sampled_new_matchings.dtype) + sampled_new_matchings
                         mapping_t = mapping_t.clamp_(min=0.0, max=1.0)
+                    elif renoise_mode_now == "bernoulli_drop":
+                        if reverse_decode_mode == "none":
+                            keep_probs = (clean_matchings * float(max(0.0, min(1.0, ratio)))).clamp(0.0, 1.0)
+                            mapping_t = torch.bernoulli(keep_probs).to(dtype=clean_matchings.dtype)
+                        else:
+                            mapping_t = self.batched_bernoulli_drop_clean_matchings_seeded(
+                                clean_matchings=clean_matchings,
+                                keep_probability=ratio,
+                                pair_gid=expanded_batch["pair_gid"],
+                                sample_slot=expanded_batch["sample_slot"].to(device=self.device),
+                                step_idx=step_idx,
+                            )
                     else:
-                        if self.args.renoise_mode == "topk":
+                        if renoise_mode_now == "topk":
                             mapping_t = self.batched_sample_partial_from_clean_matching_variable_size(
                                 clean_matchings,
                                 adjusted_scores,
@@ -2878,13 +3080,17 @@ class TrainerDense(object):
                     next_mask=mapping_t > 0.5,
                 )
 
-        if reverse_decode_mode == "blockwise_autoregressive":
+        mode_now = str(getattr(self.args, "constrained_greedy_mode", "row_top1_unique_n2"))
+        if reverse_decode_mode == "blockwise_autoregressive" or (
+            reverse_decode_mode == "constrained"
+            and steps > 0
+            and not mode_now.startswith("alternating_")
+        ):
             mapping_t = mapping_t.masked_fill(~pair_mask, 0.0)
         else:
             flat_decode_scores = final_adjusted_scores
             if flat_decode_scores is None:
                 flat_decode_scores = mapping_t.masked_fill(~pair_mask, float("-inf"))
-            mode_now = str(getattr(self.args, "constrained_greedy_mode", "global_n3"))
             final_decode_start = self.start_timer()
             flat_matchings = self.batched_constrained_matching_decode_by_mode(
                 flat_decode_scores,
@@ -2902,6 +3108,8 @@ class TrainerDense(object):
                     flat_decode_scores,
                     flat_matchings,
                     max_matching_size,
+                    max_rounds=int(getattr(self.args, "repair_max_rounds", 6)),
+                    pair_mask=pair_mask,
                 )
                 final_repair_elapsed = self.stop_timer(final_repair_start)
                 self.timing_totals["partialdiff_final_repair_total"] += final_repair_elapsed
@@ -2963,20 +3171,44 @@ class TrainerDense(object):
 
     def score(self, testing_graph_set="test", test_k=100, top_k_approach="parallel"):
         assert top_k_approach == "parallel"
-        if testing_graph_set == "test":
+        use_split_test_batches = (
+            testing_graph_set == "test"
+            and (
+                int(getattr(self.args, "test_batch_size_small", 0) or 0) > 0
+                or int(getattr(self.args, "test_batch_size_large", 0) or 0) > 0
+            )
+            and len(self.testing_graphs) > 0
+            and (len(self.testing_graphs_small) + len(self.testing_graphs_large) == len(self.testing_graphs))
+        )
+        if use_split_test_batches:
+            split_loaders = []
+            if len(self.testing_graphs_small) > 0:
+                split_loaders.append(self.testing_data_small_loader)
+            if len(self.testing_graphs_large) > 0:
+                split_loaders.append(self.testing_data_large_loader)
+            loader = itertools.chain.from_iterable(split_loaders)
+            dataset_len = len(self.testing_graphs)
+        elif testing_graph_set == "test":
             loader = self.testing_data_loader
+            dataset_len = len(self.testing_graphs)
         elif testing_graph_set == "val":
             loader = self.val_data_loader
+            dataset_len = len(self.val_graphs)
         elif testing_graph_set == "small":
             loader = self.testing_data_small_loader
+            dataset_len = len(self.testing_graphs_small)
         else:
             loader = self.testing_data_large_loader
+            dataset_len = len(self.testing_graphs_large)
+        if dataset_len <= 0:
+            raise ValueError(f"Requested evaluation split '{testing_graph_set}' is empty for dataset {self.args.dataset}.")
 
         print("\n\nEvaluate Dense DiffGED with {} topk {} on {} set.\n".format(top_k_approach, test_k, testing_graph_set))
         self.model.eval()
         self.reset_timing_stats()
         pair_limit = int(getattr(self.args, "max_test_pairs", 0))
         pairs_processed = 0
+        finite_gt_pairs = 0
         pred_sum = 0.0
         gt_sum = 0.0
         abs_error_sum = 0.0
@@ -3160,11 +3392,16 @@ class TrainerDense(object):
 
             pairs_processed += int(gt_values.numel())
             pred_sum += float(pred_ged.sum().item())
-            gt_sum += float(gt_values.sum().item())
-            abs_error_sum += float(torch.abs(pred_ged - gt_values).sum().item())
             time_sum += float(running_time.sum().item())
-            pred_lt_gt_sum += float((pred_ged < gt_values).float().sum().item())
-            acc_sum += float((pred_ged == gt_values).float().sum().item())
+            finite_gt_mask = torch.isfinite(gt_values)
+            if bool(finite_gt_mask.any()):
+                finite_gt_pairs += int(finite_gt_mask.sum().item())
+                pred_f = pred_ged[finite_gt_mask]
+                gt_f = gt_values[finite_gt_mask]
+                gt_sum += float(gt_f.sum().item())
+                abs_error_sum += float(torch.abs(pred_f - gt_f).sum().item())
+                pred_lt_gt_sum += float((pred_f < gt_f).float().sum().item())
+                acc_sum += float((pred_f == gt_f).float().sum().item())
             original_queries = torch.where(batch["pair_swapped"], batch["pair"][:, 1], batch["pair"][:, 0])
             graph_ids.extend(int(v) for v in original_queries.detach().cpu().tolist())
             pred_values.extend(float(v) for v in pred_ged.detach().cpu().tolist())
@@ -3226,35 +3463,49 @@ class TrainerDense(object):
 
         num = max(pairs_processed, 1)
         avg_pred_ged = round(pred_sum / num, 3)
-        avg_gt_ged = round(gt_sum / num, 3)
-        mae = round(abs_error_sum / num, 3)
-        acc = round(acc_sum / num, 3)
+        has_gt = finite_gt_pairs > 0
+        gt_denom = max(finite_gt_pairs, 1)
+        avg_gt_ged = round(gt_sum / gt_denom, 3) if has_gt else None
+        mae = round(abs_error_sum / gt_denom, 3) if has_gt else None
+        acc = round(acc_sum / gt_denom, 3) if has_gt else None
         time_usage = round(time_sum / num, 5)
         diffusion_total_time_s = round(time_usage * num, 5)
-        pred_lt_gt_count = int(pred_lt_gt_sum)
-        pred_lt_gt_ratio = round(pred_lt_gt_sum / num, 3)
-        fea = round((sum(1 for pred_value, gt_value in zip(pred_values, gt_targets) if pred_value >= gt_value)) / num, 3)
+        pred_lt_gt_count = int(pred_lt_gt_sum) if has_gt else 0
+        pred_lt_gt_ratio = round(pred_lt_gt_sum / gt_denom, 3) if has_gt else None
+        fea = (
+            round((sum(1 for pred_value, gt_value in zip(pred_values, gt_targets) if not math.isnan(gt_value) and pred_value >= gt_value)) / gt_denom, 3)
+            if has_gt
+            else None
+        )
 
         pres = {}
         gts = {}
-        for gid, pred_value, gt_value in zip(graph_ids, pred_values, gt_targets):
-            pres.setdefault(gid, []).append(pred_value)
-            gts.setdefault(gid, []).append(gt_value)
+        if has_gt:
+            for gid, pred_value, gt_value in zip(graph_ids, pred_values, gt_targets):
+                if math.isnan(gt_value):
+                    continue
+                pres.setdefault(gid, []).append(pred_value)
+                gts.setdefault(gid, []).append(gt_value)
 
         rho_values = []
         tau_values = []
         pk10_values = []
         pk20_values = []
         for graph_id in pres:
-            rho_values.append(spearmanr(pres[graph_id], gts[graph_id])[0])
-            tau_values.append(kendalltau(pres[graph_id], gts[graph_id])[0])
+            if len(pres[graph_id]) >= 2:
+                rho_values.append(spearmanr(pres[graph_id], gts[graph_id])[0])
+                tau_values.append(kendalltau(pres[graph_id], gts[graph_id])[0])
             pk10_values.append(self.cal_pk(10, pres[graph_id], gts[graph_id]))
             pk20_values.append(self.cal_pk(20, pres[graph_id], gts[graph_id]))
 
-        rho = round(float(np.nanmean(rho_values)), 3) if rho_values else float("nan")
-        tau = round(float(np.nanmean(tau_values)), 3) if tau_values else float("nan")
-        pk10 = round(float(np.nanmean(pk10_values)), 3) if pk10_values else float("nan")
-        pk20 = round(float(np.nanmean(pk20_values)), 3) if pk20_values else float("nan")
+        def _safe_nanmean(vals):
+            clean = [float(v) for v in vals if v is not None and not math.isnan(float(v))]
+            return round(float(np.mean(clean)), 3) if clean else None
+
+        rho = _safe_nanmean(rho_values)
+        tau = _safe_nanmean(tau_values)
+        pk10 = _safe_nanmean(pk10_values)
+        pk20 = _safe_nanmean(pk20_values)
 
         self.results.append((
             "model_name", "topk_approach", "dataset", "graph_set", "#testing_pairs",
@@ -3610,13 +3861,18 @@ class TrainerDense(object):
         return "".join(lines)
 
     def _resolve_graph_json_path(self, dataset_root, graph_id):
-        train_path = Path(dataset_root) / "train" / f"{graph_id}.json"
-        if train_path.exists():
-            return train_path
-        test_path = Path(dataset_root) / "test" / f"{graph_id}.json"
-        if test_path.exists():
-            return test_path
-        raise FileNotFoundError(f"Graph json not found for id={graph_id}: {train_path} or {test_path}")
+        root = Path(dataset_root)
+        candidates = [
+            root / "train" / f"{graph_id}.json",
+            root / "train" / "graphs" / f"{graph_id}.json",
+            root / "test" / f"{graph_id}.json",
+            root / "test" / "graphs" / f"{graph_id}.json",
+            root / "graphs" / f"{graph_id}.json",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        raise FileNotFoundError(f"Graph json not found for id={graph_id} under {root}")
 
     def _build_graph_text_cache(self, candidate_pairs, dataset_root, cache_dir):
         graph_ids = set()
@@ -3910,9 +4166,16 @@ class TrainerDense(object):
         full_size = torch.tensor([min(n1, n2)], dtype=torch.long, device=self.device)
         score_input = avg_scores.unsqueeze(0).to(device=self.device, dtype=torch.float)
         decoded = self.batched_constrained_matching_decode_by_mode(score_input, full_size)
-        mode_now = str(getattr(self.args, "constrained_greedy_mode", "global_n3"))
+        mode_now = str(getattr(self.args, "constrained_greedy_mode", "row_top1_unique_n2"))
         if self._uses_top1_decode_mode(mode_now):
-            decoded = self.batched_repair_matching_completion(score_input, decoded, full_size)
+            avg_pair_mask = torch.ones((1, n1, n2), dtype=torch.bool, device=self.device)
+            decoded = self.batched_repair_matching_completion(
+                score_input,
+                decoded,
+                full_size,
+                max_rounds=int(getattr(self.args, "repair_max_rounds", 6)),
+                pair_mask=avg_pair_mask,
+            )
         avg_matching = decoded[0, :n1, :n2].detach().cpu().to(dtype=torch.float)
         _row_mapping, matched_pairs = self._dense_matching_to_row_mapping(avg_matching)
         avg_candidate_ged = self._recompute_dense_minimal_ged_for_pair(graph_1, graph_2, matched_pairs)
@@ -4256,7 +4519,10 @@ class TrainerDense(object):
             if stdin_enable and not bool(solver_config.get("supports_stdin", False)):
                 raise ValueError(f"{search_backend} does not support --app-bmao-stdin-enable; use file-based graph payloads.")
             model_dir = str(Path(ged_bin).resolve().parent)
-            dataset_root, _resolved_dataset_name = resolve_dataset_root(self.data_path, self.args.dataset)
+            if getattr(self.args, "fixed_pair_root", None):
+                dataset_root = None
+            else:
+                dataset_root, _resolved_dataset_name = resolve_dataset_root(self.data_path, self.args.dataset)
 
             with tempfile.TemporaryDirectory(prefix="dense_app_bmao_") as temp_dir:
                 graph_cache = self._build_graph_text_cache(candidate_pairs, dataset_root, temp_dir)
@@ -4639,7 +4905,25 @@ class TrainerDense(object):
         avg_baseline = sum(item["baseline_candidate_ged"] for item in pair_results) / num_pairs
         avg_refined = sum(item["refined_ged"] for item in pair_results) / num_pairs
         avg_app_bmao_reported = sum(item["app_bmao_reported_ged"] for item in pair_results) / num_pairs
-        avg_gt = sum(item["gt_ged"] for item in pair_results) / num_pairs
+        finite_gt_items = [
+            item for item in pair_results
+            if item.get("gt_ged") is not None and not math.isnan(float(item["gt_ged"]))
+        ]
+        avg_gt = (
+            sum(float(item["gt_ged"]) for item in finite_gt_items) / len(finite_gt_items)
+            if finite_gt_items
+            else None
+        )
+        avg_delta_refined_gt = (
+            sum(float(item["refined_ged"]) - float(item["gt_ged"]) for item in finite_gt_items) / len(finite_gt_items)
+            if finite_gt_items
+            else None
+        )
+        for item in pair_results:
+            if item.get("gt_ged") is not None and math.isnan(float(item["gt_ged"])):
+                item["gt_ged"] = None
+            if item.get("delta_refined_minus_gt") is not None and math.isnan(float(item["delta_refined_minus_gt"])):
+                item["delta_refined_minus_gt"] = None
         total_solver_time_s = sum(item["sum_solver_time_s"] for item in pair_results)
         total_wall_time_s = sum(item["sum_wall_time_s"] for item in pair_results)
         external_search_space_total = sum(int(item.get("external_search_space", 0) or 0) for item in pair_results)
@@ -4673,7 +4957,7 @@ class TrainerDense(object):
             "avg_app_bmao_reported_ged": avg_app_bmao_reported,
             "avg_gt_ged": avg_gt,
             "avg_delta_refined_minus_baseline": avg_refined - avg_baseline,
-            "avg_delta_refined_minus_gt": avg_refined - avg_gt,
+            "avg_delta_refined_minus_gt": avg_delta_refined_gt,
             "total_solver_time_s": total_solver_time_s,
             "total_wall_time_s": total_wall_time_s,
             "external_search_space_total": int(external_search_space_total),
@@ -4745,7 +5029,7 @@ class TrainerDense(object):
                         graph_1_gid=int(item["graph_1_gid"]),
                         graph_2_gid=int(item["graph_2_gid"]),
                         produced_ged=float(item["refined_ged"]),
-                        reference_ged=float(item["gt_ged"]),
+                        reference_ged=(None if item["gt_ged"] is None else float(item["gt_ged"])),
                         solver_time=float(item["sum_solver_time_s"]),
                         total_time=float(item["sum_wall_time_s"]),
                         n1=n1,
@@ -4780,15 +5064,33 @@ class TrainerDense(object):
             json.dump(summary, handle, indent=2)
 
         refine_time_usage = round(total_wall_time_s / num_pairs, 5)
-        refine_mae = round(sum(abs(float(item["refined_ged"]) - float(item["gt_ged"])) for item in pair_results) / num_pairs, 3)
-        refine_acc = round(sum(1.0 for item in pair_results if float(item["refined_ged"]) == float(item["gt_ged"])) / num_pairs, 3)
-        refine_pred_lt_gt_count = int(sum(1 for item in pair_results if float(item["refined_ged"]) < float(item["gt_ged"])))
-        refine_pred_lt_gt_ratio = round(refine_pred_lt_gt_count / num_pairs, 3)
-        refine_fea = round(sum(1.0 for item in pair_results if float(item["refined_ged"]) >= float(item["gt_ged"])) / num_pairs, 3)
+        has_refine_gt = len(finite_gt_items) > 0
+        gt_cnt = max(len(finite_gt_items), 1)
+        refine_mae = (
+            round(sum(abs(float(item["refined_ged"]) - float(item["gt_ged"])) for item in finite_gt_items) / gt_cnt, 3)
+            if has_refine_gt
+            else None
+        )
+        refine_acc = (
+            round(sum(1.0 for item in finite_gt_items if float(item["refined_ged"]) == float(item["gt_ged"])) / gt_cnt, 3)
+            if has_refine_gt
+            else None
+        )
+        refine_pred_lt_gt_count = (
+            int(sum(1 for item in finite_gt_items if float(item["refined_ged"]) < float(item["gt_ged"])))
+            if has_refine_gt
+            else 0
+        )
+        refine_pred_lt_gt_ratio = round(refine_pred_lt_gt_count / gt_cnt, 3) if has_refine_gt else None
+        refine_fea = (
+            round(sum(1.0 for item in finite_gt_items if float(item["refined_ged"]) >= float(item["gt_ged"])) / gt_cnt, 3)
+            if has_refine_gt
+            else None
+        )
 
         refine_pres = {}
         refine_gts = {}
-        for item in pair_results:
+        for item in finite_gt_items:
             gid = int(item["graph_1"])
             refine_pres.setdefault(gid, []).append(float(item["refined_ged"]))
             refine_gts.setdefault(gid, []).append(float(item["gt_ged"]))
@@ -4798,15 +5100,20 @@ class TrainerDense(object):
         refine_pk10_values = []
         refine_pk20_values = []
         for graph_id in refine_pres:
-            refine_rho_values.append(spearmanr(refine_pres[graph_id], refine_gts[graph_id])[0])
-            refine_tau_values.append(kendalltau(refine_pres[graph_id], refine_gts[graph_id])[0])
+            if len(refine_pres[graph_id]) >= 2:
+                refine_rho_values.append(spearmanr(refine_pres[graph_id], refine_gts[graph_id])[0])
+                refine_tau_values.append(kendalltau(refine_pres[graph_id], refine_gts[graph_id])[0])
             refine_pk10_values.append(self.cal_pk(10, refine_pres[graph_id], refine_gts[graph_id]))
             refine_pk20_values.append(self.cal_pk(20, refine_pres[graph_id], refine_gts[graph_id]))
 
-        refine_rho = round(float(np.nanmean(refine_rho_values)), 3) if refine_rho_values else float("nan")
-        refine_tau = round(float(np.nanmean(refine_tau_values)), 3) if refine_tau_values else float("nan")
-        refine_pk10 = round(float(np.nanmean(refine_pk10_values)), 3) if refine_pk10_values else float("nan")
-        refine_pk20 = round(float(np.nanmean(refine_pk20_values)), 3) if refine_pk20_values else float("nan")
+        def _safe_refine_mean(vals):
+            clean = [float(v) for v in vals if v is not None and not math.isnan(float(v))]
+            return round(float(np.mean(clean)), 3) if clean else None
+
+        refine_rho = _safe_refine_mean(refine_rho_values)
+        refine_tau = _safe_refine_mean(refine_tau_values)
+        refine_pk10 = _safe_refine_mean(refine_pk10_values)
+        refine_pk20 = _safe_refine_mean(refine_pk20_values)
 
         print(
             "Integrated App-BMao summary: backend={} avg_baseline_candidate_ged={:.3f} avg_refined_ged={:.3f} avg_app_bmao_reported_ged={:.3f} total_solver_time_s={:.3f} total_wall_time_s={:.3f} candidates={}/{}".format(
@@ -4833,7 +5140,7 @@ class TrainerDense(object):
                 refine_mae,
                 refine_acc,
                 round(avg_refined, 3),
-                round(avg_gt, 3),
+                (round(avg_gt, 3) if avg_gt is not None else None),
                 refine_fea,
                 refine_rho,
                 refine_tau,
