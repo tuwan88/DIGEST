@@ -62,7 +62,6 @@ def parameter_parser():
         "--dense-layer-update-order",
         choices=["legacy", "edge_then_node", "node_then_edge"],
         default="legacy",
-        help="Denoiser block update order: legacy (dense edge->node, sparse node->edge), edge_then_node, or paper Algorithm 2 node_then_edge.",
     )
 
     parser.add_argument("--batch-size", type=int, default=128)
@@ -71,13 +70,11 @@ def parameter_parser():
         "--test-batch-size-small",
         type=int,
         default=0,
-        help="Optional split batch-size override for small test pairs (max(n1, n2) <= 10). Values <= 0 fall back to --test-batch-size.",
     )
     parser.add_argument(
         "--test-batch-size-large",
         type=int,
         default=0,
-        help="Optional split batch-size override for large test pairs (max(n1, n2) > 10). Values <= 0 fall back to --test-batch-size.",
     )
     parser.add_argument(
         "--test-nodes",
@@ -112,13 +109,13 @@ def parameter_parser():
         "--partialdiff-noise-mode",
         choices=["fixed_count", "bernoulli_drop"],
         default="bernoulli_drop",
-        help="PartialDiff training corruption: independent Bernoulli keep/drop on GT=1 edges (paper Eq. 6-8) or legacy fixed-count subset.",
+        help="PartialDiff training corruption: fixed-count subset or independent Bernoulli keep/drop on GT=1 edges only. Both modes never create 0->1 edges.",
     )
     parser.add_argument(
         "--partialdiff-keep-schedule",
         choices=["linear", "alpha_bar"],
         default="alpha_bar",
-        help="PartialDiff GT-edge survival schedule: one-way categorical absorption alpha_bar (paper Eq. 7-8) or legacy linear 1-t/T.",
+        help="PartialDiff GT-edge survival schedule: linear 1-t/T or the one-way categorical diffusion alpha_bar.",
     )
 
     parser.add_argument("--topk-approach", choices=["parallel"], default="parallel")
@@ -174,7 +171,7 @@ def parameter_parser():
         dest="app_bmao_anchor_ratio",
         type=float,
         default=0.0,
-        help="Keep the highest-probability fraction of matched edges as hard anchors before refinement (paper default 0.0).",
+        help="Keep the highest-probability fraction of matched edges as hard anchors before refinement.",
     )
     add_arg(
         "--app-bmao-workers",
@@ -322,14 +319,13 @@ def parameter_parser():
         dest="v9_candidate_cap",
         type=int,
         default=0,
-        help="Per-row real-target candidate column cap used by gpu_refine; <=0 uses --gpu-branch-width (W in Algorithm 3).",
+        help="Per-row real-target candidate column cap q used by gpu_refine.",
     )
     parser.add_argument(
         "--gpu-ub-prune",
         dest="v9_ub_prune",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Prune search actions whose admissible lower bound >= incumbent best_ub in gpu_refine.",
     )
     add_arg(
         "--gpu-max-search-depth",
@@ -418,7 +414,6 @@ def parameter_parser():
         "--repair-max-rounds",
         type=int,
         default=6,
-        help="Maximum global-greedy repair rounds R_rep after row-top1 conflict resolution before ascending-index fallback (paper Appendix A.2 default 6; <0 disables the cap).",
     )
 
     parser.add_argument("--match-label-weight", type=float, default=1.0)
@@ -441,7 +436,7 @@ def parameter_parser():
         "--reverse-row-top1-repair-mode",
         choices=["final_step", "every_step"],
         default="every_step",
-        help="When using row_top1_unique_n2 reverse decoding, repair every reverse step (Algorithm 1) or only the final step.",
+        help="When using row_top1_unique_n2 reverse decoding, repair only the final reverse step or every reverse step.",
     )
     parser.add_argument(
         "--diagnostic-rowtop1-global-overlap",

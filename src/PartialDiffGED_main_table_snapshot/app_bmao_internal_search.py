@@ -1782,7 +1782,6 @@ class InternalAppBmaoSearchRunner:
             torch.full((num_states, n1), -1, dtype=torch.long, device=device),
         )
         batch_n1 = row_valid.sum(dim=1).long()
-        # Use general dense repair directly when row_valid or col_valid is non-prefix.
         row_taken = selected.any(dim=2) | blocked_rows
         col_taken = selected.any(dim=1) | (~col_valid)
         selected_counts = selected.reshape(num_states, -1).sum(dim=1).long()
@@ -1795,7 +1794,6 @@ class InternalAppBmaoSearchRunner:
         work_scores = work_scores.masked_fill(row_taken.unsqueeze(2), float('-inf'))
         work_scores = work_scores.masked_fill(col_taken.unsqueeze(1), float('-inf'))
 
-        # Stage 1: single parallel row-top1 proposal + column conflict resolution.
         active_batch_mask = selected_counts < full_sizes
         if bool(active_batch_mask.any()):
             row_best_scores, row_best_cols = torch.max(work_scores, dim=2)
@@ -1821,7 +1819,6 @@ class InternalAppBmaoSearchRunner:
                     work_scores[s_idx, :, c_idx] = float('-inf')
                     selected_counts += torch.bincount(s_idx, minlength=num_states).to(dtype=selected_counts.dtype)
 
-        # Stage 2: at most R_rep global-greedy repair rounds.
         rem_max = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
         repair_limit = rem_max if int(max_repair_rounds) < 0 else min(rem_max, int(max_repair_rounds))
         state_ids = torch.arange(num_states, device=device, dtype=torch.long)
@@ -1845,7 +1842,6 @@ class InternalAppBmaoSearchRunner:
             work_scores[s_idx, :, c_idx] = float('-inf')
             selected_counts[s_idx] += 1
 
-        # Stage 3: ascending-index prefix-sum fallback in O(n1 + n2).
         left = (full_sizes - selected_counts).clamp_min(0)
         if bool((left > 0).any()):
             free_rows = row_valid & (~row_taken)
@@ -1903,7 +1899,6 @@ class InternalAppBmaoSearchRunner:
         row_ids = row_ids_1d.view(1, -1).expand(num_states, -1)
         row_sentinel = torch.full_like(row_ids, n1)
 
-        # Stage 1 (Appendix A.2): one parallel row-wise top-1 + column conflict resolution pass.
         active_batch_mask = selected_counts < full_sizes
         if bool(active_batch_mask.any()):
             row_best_scores, row_best_cols = torch.max(work_scores, dim=2)
@@ -1944,7 +1939,6 @@ class InternalAppBmaoSearchRunner:
                     work_scores[active_state, :, active_cols] = float('-inf')
                     selected_counts += torch.bincount(active_state, minlength=num_states).to(dtype=selected_counts.dtype)
 
-        # Stage 2 (Appendix A.2): at most R_rep global-greedy repair rounds over residual feasible scores.
         rem_max = int((full_sizes - selected_counts).clamp_min(0).max().item()) if full_sizes.numel() > 0 else 0
         repair_limit = rem_max if int(max_repair_rounds) < 0 else min(rem_max, int(max_repair_rounds))
         state_ids = torch.arange(num_states, device=device, dtype=torch.long)
@@ -1968,7 +1962,6 @@ class InternalAppBmaoSearchRunner:
             work_scores[s_idx, :, c_idx] = float('-inf')
             selected_counts[s_idx] += 1
 
-        # Stage 3 (Appendix A.2): deterministic batched ascending-index fallback in O(n1 + n2).
         left = (full_sizes - selected_counts).clamp_min(0)
         if bool((left > 0).any()):
             free_rows = row_valid & (~row_taken)

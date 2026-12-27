@@ -2235,7 +2235,6 @@ class TrainerDense(object):
             work_scores[valid_batch, :, valid_cols_sel] = float("-inf")
             selected_counts[valid_batch] += 1
 
-        # Appendix A.2 deterministic ascending-index batched fallback in O(n1 + n2).
         left = (full_sizes - selected_counts).clamp_min(0)
         if bool((left > 0).any()):
             free_rows = valid_rows & (~row_taken)
@@ -2330,7 +2329,6 @@ class TrainerDense(object):
         return seed
 
     def _splitmix64_grid_uniform(self, pair_gid, sample_slot, step_idx, num_rows, num_cols, device):
-        """Batch-invariant, padding-invariant, zero-lag-correlation 64-bit SplitMix64 uniform(0, 1) per (b, r, c)."""
         bsz = int(pair_gid.shape[0])
         base_seed = int(getattr(self.args, "seed", 0))
         g0 = pair_gid[:, 0].to(device=device, dtype=torch.int64).view(bsz, 1, 1)
@@ -2366,7 +2364,6 @@ class TrainerDense(object):
         sample_slot,
         step_idx,
     ):
-        """Algorithm 1 stochastic erase M_{t-1} ~ Bernoulli(M_tilde_t Q_bar_{t-1}), invariant to batch/padding."""
         prob = float(max(0.0, min(1.0, keep_probability)))
         if prob <= 0.0:
             return torch.zeros_like(clean_matchings)

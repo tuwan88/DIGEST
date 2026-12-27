@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Train or evaluate the dense PartialDiffGED variant on ogbg-molhiv.
 # Examples:
 #   bash scripts/train_molhiv_dense_disjoint.sh train_dense
 #   CUDA_VISIBLE_DEVICES=0 EPOCH_END=10 bash scripts/train_molhiv_dense_disjoint.sh all

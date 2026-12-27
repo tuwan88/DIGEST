@@ -13,8 +13,6 @@ class CategoricalDiffusion(object):
 
     # Noise schedule
     if self.absorbing:
-      # Analytical discrete one-way absorbing rate beta_t = 1 / (T - t + 1) for t = 1..T,
-      # so cumulative survival under Eq. (6)-(8) is exact: alpha_bar_t = prod_{s<=t} (1 - beta_s) = 1 - t / T.
       t_steps = np.arange(1, T + 1, dtype=np.float64)
       self.beta = 1.0 / (float(T) - t_steps + 1.0)
       self.alpha = np.clip(1.0 - self.beta, 0.0, 1.0)
@@ -32,10 +30,8 @@ class CategoricalDiffusion(object):
     beta = self.beta.reshape((-1, 1, 1))
     eye = np.eye(2).reshape((1, 2, 2))
     if self.absorbing:
-      # One-way absorption: 0 stays 0, while 1 can only be erased into 0.
       self.stationary = np.array([[1.0, 0.0], [1.0, 0.0]], dtype=float)
     else:
-      # Symmetric discrete diffusion (DiffGED baseline): uniform stationary distribution.
       self.stationary = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=float)
     self.Qs = (1.0 - beta) * eye + beta * self.stationary.reshape((1, 2, 2))
 
@@ -45,7 +41,6 @@ class CategoricalDiffusion(object):
     self.Q_bar = np.stack(Q_bar, axis=0)
 
   def transition_matrices(self, target_t, source_t):
-    """Analytical skipped-step transition Q_{target -> source} avoiding singular matrix inversion."""
     target_t = np.asarray(target_t, dtype=int)
     source_t = np.asarray(source_t, dtype=int)
     num = self.alpha_bar[source_t]
